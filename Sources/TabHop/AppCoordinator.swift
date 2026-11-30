@@ -10,7 +10,7 @@ final class AppCoordinator {
     private let loginItemManager = LoginItemManager()
     private let permissionMonitor = AccessibilityPermissionMonitor()
     private let windowMonitor = WindowMonitor()
-    private lazy var windowActivator = WindowActivator(registry: windowMonitor.registry)
+    private lazy var windowActivator = WindowActivator(registry: windowMonitor.registry, bridge: windowMonitor.bridge)
     private let hotkeyController = HotkeyController()
     private let statusBarController = StatusBarController()
     private let onboardingController = OnboardingWindowController()
@@ -35,6 +35,7 @@ final class AppCoordinator {
 
         let trusted = permissionMonitor.refreshNow()
         statusBarController.updatePermissionState(isTrusted: trusted)
+        statusBarController.updateFullModeAvailability(isAvailable: windowMonitor.isFullModeAvailable)
 
         if trusted {
             activateMonitoringAndHotkeys()
@@ -134,6 +135,12 @@ final class AppCoordinator {
         windowMonitor.onAccessibilityDisabled = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.permissionMonitor.refreshNow()
+            }
+        }
+
+        windowMonitor.onFullModeAvailabilityChanged = { [weak self] isAvailable in
+            Task { @MainActor [weak self] in
+                self?.statusBarController.updateFullModeAvailability(isAvailable: isAvailable)
             }
         }
 
@@ -249,7 +256,16 @@ final class AppCoordinator {
     private func handleStepOrBegin(direction: SwitcherSession.Direction) {
         if !session.isActive {
             let items = windowMonitor.currentWindows()
-            let result = session.begin(items: items, direction: direction, quickTapEnabled: true)
+            let focusedID = windowMonitor.currentFocusedWindowID()
+            // Non-blocking background reconciliation against system window list (Layer 3 freshness).
+            windowMonitor.reconcileOnPanelOpen()
+
+            let result = session.begin(
+                items: items,
+                direction: direction,
+                quickTapEnabled: true,
+                focusedContext: .known(focusedID)
+            )
             switch result {
             case .armQuickTapTimer:
                 hotkeyController.beginSessionTracking()
@@ -310,7 +326,7 @@ final class AppCoordinator {
         if case let .commit(target) = result {
             windowMonitor.optimisticallyPromoteToFront(target.id)
             windowActivator.activate(
-                windowID: target.id,
+                item: target,
                 onAccessibilityDisabled: { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.permissionMonitor.refreshNow()

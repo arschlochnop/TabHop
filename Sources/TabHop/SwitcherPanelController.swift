@@ -82,6 +82,20 @@ private struct WindowTileView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .frame(width: SwitcherLayout.tileWidth, height: SwitcherLayout.tileHeight)
+        .overlay(alignment: .topTrailing) {
+            if let badge = item.spaceBadgeText {
+                Text(badge)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(0.10))
+                    )
+                    .padding(6)
+            }
+        }
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(isSelected ? Color.accentColor.opacity(0.28) : Color.clear)

@@ -5,6 +5,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private var isPermissionTrusted = true
+    private var isFullModeAvailable = true
     private var shortcutDisplayText = "⌥Tab"
 
     var onOpenPermissions: (() -> Void)?
@@ -25,6 +26,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         refreshToolTip()
     }
 
+    func updateFullModeAvailability(isAvailable: Bool) {
+        guard isFullModeAvailable != isAvailable else { return }
+        isFullModeAvailable = isAvailable
+        refreshToolTip()
+        rebuildMenu()
+    }
+
     func updatePermissionState(isTrusted: Bool) {
         isPermissionTrusted = isTrusted
         if let button = statusItem.button {
@@ -37,9 +45,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func refreshToolTip() {
-        statusItem.button?.toolTip = isPermissionTrusted
-            ? "TabHop — 按 \(shortcutDisplayText) 切换窗口"
-            : "TabHop — 需要辅助功能权限"
+        if !isPermissionTrusted {
+            statusItem.button?.toolTip = "TabHop — 需要辅助功能权限"
+        } else if !isFullModeAvailable {
+            statusItem.button?.toolTip = "TabHop — 当前系统上完整模式不可用"
+        } else {
+            statusItem.button?.toolTip = "TabHop — 按 \(shortcutDisplayText) 切换窗口"
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -57,6 +69,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             )
             permissionItem.target = self
             menu.addItem(permissionItem)
+            menu.addItem(.separator())
+        }
+
+        if !isFullModeAvailable {
+            let degradedItem = NSMenuItem(
+                title: "当前系统上完整模式不可用",
+                action: nil,
+                keyEquivalent: ""
+            )
+            degradedItem.isEnabled = false
+            menu.addItem(degradedItem)
             menu.addItem(.separator())
         }
 
