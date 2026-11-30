@@ -73,7 +73,9 @@ final class WindowFilterTests: XCTestCase {
         XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 5, title: "   ", subrole: nil), config: config))
         XCTAssertTrue(WindowFilter.shouldInclude(makeWindow(id: 6, title: "SDL Game", subrole: nil), config: config))
         XCTAssertTrue(WindowFilter.shouldInclude(makeWindow(id: 7, title: "Preferences", subrole: "AXDialog"), config: config))
-        XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 8, isFullScreen: true), config: config))
+        // Fullscreen windows currently visible on screen are included; off-space fullscreen windows are excluded.
+        XCTAssertTrue(WindowFilter.shouldInclude(makeWindow(id: 8, isFullScreen: true, isOnCurrentSpace: true), config: config))
+        XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 13, isFullScreen: true, isOnCurrentSpace: false), config: config))
         XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 9, isAppHidden: true), config: config))
         XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 10, isOnCurrentSpace: false), config: config))
         XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 11, frame: WindowRect(x: 0, y: 0, width: 40, height: 300)), config: config))

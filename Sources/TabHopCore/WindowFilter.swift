@@ -34,7 +34,7 @@ public enum WindowFilter {
             return false
         }
 
-        if window.isAppHidden || window.isFullScreen {
+        if window.isAppHidden {
             return false
         }
 
