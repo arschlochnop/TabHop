@@ -1,6 +1,6 @@
 # TabHop
 
-一个极简、零依赖、纯公开 API 的 macOS 窗口切换器。
+一个极简、零第三方依赖的 macOS 窗口切换器。
 
 macOS 自带的 `⌘Tab` 只能在不同应用间切换，同一应用的多个窗口无法直接切。TabHop 只做一件事：**按住 `⌥` 敲 `Tab`，按“窗口”而不是按“应用”极速切换**。
 
@@ -8,15 +8,18 @@ macOS 自带的 `⌘Tab` 只能在不同应用间切换，同一应用的多个�
 
 ## 功能特性
 
-- **按窗口切换**：同一应用的多个窗口各自独立显示（应用图标 + 窗口标题），按最近使用（MRU）顺序排列。
+- **列出全部窗口**：覆盖所有桌面空间、原生全屏空间、最小化窗口以及被 `⌘H` 隐藏的应用窗口；同一应用的多个窗口各自独立显示（应用图标 + 窗口标题），按最近使用（MRU）顺序排列。
+- **空间角标与最小化还原**：非当前桌面与全屏空间窗口在面板右上角显示角标（如 `桌面 1`、`全屏`）；最小化窗口排在末尾，选中时自动还原并聚焦。
+- **跨空间可靠切窗**：支持从原生全屏空间直接切到任意桌面窗口，或在同一应用跨多个空间存在窗口时精准切到选中的那一个。
 - **150ms 快速敲击直切**：按下 `⌥Tab` 并在约 150 毫秒内松开 `⌥`，直接切回上一个窗口而不弹出面板，避免闪烁。
 - **完整键盘操作**：继续按 `Tab` 向后移动、`⇧Tab` 向前移动（首尾循环），支持 `←` / `→` 方向键移动，松开 `⌥` 切窗，`Esc` 取消。
-- **当前桌面与最小化处理**：只列当前桌面可见窗口（含当前屏幕/副屏正在显示的全屏窗口）；最小化窗口排在末尾，选中时自动还原。
+- **三层及时性与低延迟**：
+  1. App 级 `AXObserver` 通知（启动初期订阅失败带退避重试，不误记为已订阅）；
+  2. 窗口级 `AXObserver` 订阅（每个窗口单独监听销毁、最小化、还原与标题变化）；
+  3. 每次唤起面板时主线程 O(1) 立即渲染缓存快照（< 100ms），同时后台与系统窗口列表核对一次，有差异立刻刷新当前面板；常驻空闲 CPU 接近 0%，无常驻轮询定时器。
 - **多显示器与自动换行**：切换面板始终显示在鼠标所在屏幕上，窗口较多时自动换行。
-- **极速与零闲置占用**：窗口列表与 MRU 顺序完全靠 `AXObserver` 和 `NSWorkspace` 事件驱动维护，唤起时 O(1) 读取内存快照（< 100ms），常驻空闲 CPU 占用接近 0%，无常驻轮询定时器。
-- **防卡死保护**：所有辅助功能（AX）调用均在后台线程执行并设置消息超时，无响应应用不会阻塞主线程。
 - **极简设置**：菜单栏常驻（无 Dock 图标），设置仅保留 4 项——切换快捷键、开机自启、是否包含最小化窗口、排除应用列表。
-- **纯公开 API & 零第三方依赖**：不引入任何第三方库，不调用私有框架或私有函数（如 `_AXUIElementGetWindow`、`CGS*` / `SLS*`）。
+- **零第三方依赖 & 优雅降级**：所有私有接口隔离在独立模块 `TabHopPrivateAPI` 中并动态解析；若在未来系统版本中符号失效，自动退回公开 API 模式（不崩溃），并在菜单栏提示“当前系统上完整模式不可用”。
 
 ---
 
@@ -112,22 +115,46 @@ macOS 的辅助功能（TCC）授权绑定在应用的代码签名标识上。�
 
 ## 权限说明
 
-- **辅助功能（Accessibility）**：TabHop **唯一**需要的系统权限，用于通过公开的 `AXUIElement` 接口枚举当前桌面窗口、读取窗口标题、监听窗口焦点/开关变化以及聚焦/还原目标窗口。
-- **不需要屏幕录制权限**：TabHop 不做窗口缩略图预览，调用 `CGWindowListCopyWindowInfo` 时仅读取窗口 PID、坐标和前后层序，不读取 `kCGWindowName`，不会触发屏幕录制权限弹窗。
+- **辅助功能（Accessibility）**：TabHop **唯一**需要的系统权限，用于通过 `AXUIElement` 接口枚举/补全窗口句柄、读取窗口标题、监听窗口创建/销毁/标题/最小化变化以及聚焦/还原目标窗口。
+- **不需要屏幕录制权限**：TabHop 不做窗口缩略图预览，查询系统窗口列表时不读取 `kCGWindowName` 或 WindowServer 标题，标题全部通过辅助功能读取，不会触发屏幕录制权限弹窗。
 - **动态授权与撤销感知**：
   - 首次启动无权限时显示说明窗口并引导跳转系统设置，授权后自动关闭窗口并立即生效，无需重启。
   - 运行期间若权限被撤销，菜单栏图标会变为橙色警示态并在菜单顶部提示重新授权。
 
 ---
 
+## 私有接口说明与风险
+
+macOS 公开的 `kAXWindowsAttribute` 不会返回其他桌面空间、其他全屏空间以及被隐藏应用的窗口，也没有公开的 `AXUIElement ↔ CGWindowID` 映射与跨空间单窗口聚焦接口。参考 `yabai`、`Hammerspoon` 与 `alt-tab-macos` 的实践，TabHop 将所有私有接口集中封装在独立的 `TabHopPrivateAPI` 模块中，通过 `dlopen`/`dlsym` 运行时动态加载，并通过 `WindowServerBridge` 协议对外暴露。
+
+### 使用的私有接口清单
+
+| 接口名称 | 所在框架 | 用途 |
+|---|---|---|
+| `_AXUIElementGetWindow` | `ApplicationServices` / `HIServices` | 将 `AXUIElement` 精确映射到系统 `CGWindowID`，实现系统窗口列表与 AX 句柄一一对应 |
+| `_AXUIElementCreateWithRemoteToken` | `ApplicationServices` / `HIServices` | 构造远程 token 补全其他空间与隐藏应用窗口的 `AXUIElement` 句柄，从而读取标题与订阅窗口级通知 |
+| `GetProcessForPID` | `ApplicationServices` / `HIServices` | 将 `pid_t` 转换为 `ProcessSerialNumber`，供 SkyLight 窗口激活接口使用 |
+| `SLSMainConnectionID`（回退 `CGSMainConnectionID`） | `SkyLight.framework` | 获取 WindowServer 连接 ID |
+| `SLSCopyManagedDisplaySpaces`（回退 `CGSCopyManagedDisplaySpaces`） | `SkyLight.framework` | 查询全部显示器、桌面编号、全屏空间类型及当前活跃空间，用于空间角标与全空间窗口枚举 |
+| `SLSCopyWindowsWithOptionsAndTags`（回退 `CGSCopyWindowsWithOptionsAndTags`） | `SkyLight.framework` | 按所有空间 ID 获取全空间窗口编号集合（含其他桌面、全屏、最小化、隐藏应用） |
+| `SLSCopySpacesForWindows`（回退 `CGSCopySpacesForWindows`） | `SkyLight.framework` | 查询指定 `CGWindowID` 所属空间 ID，用于标记窗口所在桌面/全屏角标 |
+| `SLSWindowQueryWindows` / `SLSWindowQueryResultCopyWindows` / `SLSWindowIterator*`（`Advance`、`GetWindowID`、`GetPID`、`GetLevel`、`GetParentID`、`GetTags`、`GetAttributes`） | `SkyLight.framework` | 单次批量查询窗口层级、父窗口与标签位（文档窗、最小化、隐藏等），精准过滤全屏标题栏遮罩与非窗口表面（不调用标题接口，不触发屏幕录制权限） |
+| `_SLPSSetFrontProcessWithOptions` | `SkyLight.framework` | 以用户触发标记（`0x200`）置前目标进程与指定窗口，触发跨空间与全屏空间切换 |
+| `SLPSPostEventRecordTo` | `SkyLight.framework` | 向目标进程发送窗口激活事件记录，确保多窗口应用跨空间切换时精确聚焦目标窗口 |
+
+### 升级失效风险与降级机制
+
+- **风险**：上述符号均为 Apple 未公开的内部接口，不保证向后兼容。未来 macOS 大版本或安全更新可能重命名、移除这些符号，或变更内部结构体/标签位定义（例如 `SLPSPostEventRecordTo` 事件缓冲区或窗口 `tags` 位偏移）。
+- **降级保护**：TabHop 在构建时不静态链接 `SkyLight.framework`，所有私有符号均运行时动态查找并对返回值做容错处理。若未来系统升级导致符号缺失或调用失败，应用**不会崩溃**，会自动降级到原有的纯公开 API 路径（仅切换当前空间可见窗口与最小化窗口），并在菜单栏显示 **“当前系统上完整模式不可用”**。
+
+---
+
 ## 已知限制
 
-1. **不支持跨桌面空间（其他 Space）**：受限于仅使用公开 API，不在当前可见屏幕上的其他桌面空间及隐藏的全屏空间中的窗口不会列出（这是不使用私有接口的有意取舍）。
-2. **最小化窗口不区分原所属空间**：macOS 公开 API 不提供最小化窗口原所属的空间信息（系统自身也将所有最小化窗口统一放在 Dock 中），开启“包含最小化窗口”时会统一列在末尾，选中后还原并激活。
-3. **隐藏应用（`⌘H`）**：被 `⌘H` 隐藏的应用的窗口不在当前桌面可见窗口列表中。
-4. **极端几何重叠场景**：对少数跨空间仍通过 `AXWindows` 返回窗口的非原生应用，TabHop 通过公开 API 的 `(PID, 窗口几何尺寸)` 交叉校验是否位于当前空间；若同一应用在不同空间恰好存在位置与尺寸完全相同的窗口，可能出现误判。
-5. **快捷键限制**：通过 Carbon `RegisterEventHotKey` 注册快捷键，要求至少包含 `⌥` / `⌃` / `⌘` 之一，且不允许覆盖系统保留的 `⌘Tab` / `⌘⇧Tab`。
-6. **开机自启依赖 `.app` 形态**：开机自启使用 `SMAppService.mainApp`，必须运行打包后的 `TabHop.app` 才能正常开关（直接 `swift run` 裸二进制时无法注册）。
+1. **快捷键限制**：通过 Carbon `RegisterEventHotKey` 注册快捷键，要求至少包含 `⌥` / `⌃` / `⌘` 之一，且不允许覆盖系统保留的 `⌘Tab` / `⌘⇧Tab`。
+2. **远程句柄补全的时间预算**：对于极少数长期运行且 `AXUIElementID` 非常稀疏的应用，单次后台远程 token 扫描设有 250ms 时间预算并带游标续扫，避免无响应或重负载应用拖慢刷新。
+3. **非独立空间设置下的桌面编号**：若在系统设置中关闭了“显示器具有单独的空间”，`SLSCopyManagedDisplaySpaces` 会将所有显示器合并为单个 `Main` 空间列表。
+4. **开机自启依赖 `.app` 形态**：开机自启使用 `SMAppService.mainApp`，必须运行打包后的 `TabHop.app` 才能正常开关（直接 `swift run` 裸二进制时无法注册）。
 
 ---
 
