@@ -1,0 +1,81 @@
+import AppKit
+
+@MainActor
+final class StatusBarController: NSObject, NSMenuDelegate {
+    private let statusItem: NSStatusItem
+    private let menu = NSMenu()
+    private var isPermissionTrusted = true
+
+    var onOpenPermissions: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
+    var onQuit: (() -> Void)?
+    var onMenuWillOpen: (() -> Void)?
+
+    override init() {
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        super.init()
+        menu.delegate = self
+        statusItem.menu = menu
+        updatePermissionState(isTrusted: true)
+    }
+
+    func updatePermissionState(isTrusted: Bool) {
+        isPermissionTrusted = isTrusted
+        if let button = statusItem.button {
+            button.image = isTrusted
+                ? StatusBarIcon.makeNormalIcon()
+                : StatusBarIcon.makePermissionWarningIcon()
+            button.toolTip = isTrusted
+                ? "TabHop — 按 ⌥Tab 切换窗口"
+                : "TabHop — 需要辅助功能权限"
+        }
+        rebuildMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        onMenuWillOpen?()
+    }
+
+    private func rebuildMenu() {
+        menu.removeAllItems()
+
+        if !isPermissionTrusted {
+            let permissionItem = NSMenuItem(
+                title: "⚠ 需要辅助功能权限（点击授权）",
+                action: #selector(handleOpenPermissions),
+                keyEquivalent: ""
+            )
+            permissionItem.target = self
+            menu.addItem(permissionItem)
+            menu.addItem(.separator())
+        }
+
+        let settingsItem = NSMenuItem(
+            title: "设置…",
+            action: #selector(handleOpenSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let quitItem = NSMenuItem(
+            title: "退出 TabHop",
+            action: #selector(handleQuit),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+    }
+
+    @objc private func handleOpenPermissions() {
+        onOpenPermissions?()
+    }
+
+    @objc private func handleOpenSettings() {
+        onOpenSettings?()
+    }
+
+    @objc private func handleQuit() {
+        onQuit?()
+    }
+}
