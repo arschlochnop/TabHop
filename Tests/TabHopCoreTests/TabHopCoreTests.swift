@@ -167,6 +167,28 @@ final class WindowListStoreTests: XCTestCase {
         XCTAssertEqual(items.map(\.id), [WindowID(3), WindowID(2), WindowID(4)])
         XCTAssertEqual(items[1].title, "B-updated")
     }
+
+    func testExcludedAppsAndHiddenToggleOnStore() {
+        var store = WindowListStore()
+        store.seedInitialWindows(
+            [
+                makeWindow(id: 1, pid: 10, bundleID: "com.example.a", title: "A"),
+                makeWindow(id: 2, pid: 20, bundleID: "com.example.b", title: "B"),
+                makeWindow(id: 3, pid: 30, bundleID: "com.example.c", title: "C"),
+            ],
+            zOrderedIDs: [WindowID(1), WindowID(2), WindowID(3)]
+        )
+
+        store.filterConfig.excludedBundleIDs = ["com.example.b"]
+        XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(1), WindowID(3)])
+
+        store.setAppHidden(pid: 10, isHidden: true)
+        XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(3)])
+
+        store.setAppHidden(pid: 10, isHidden: false)
+        store.filterConfig.excludedBundleIDs = []
+        XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(1), WindowID(2), WindowID(3)])
+    }
 }
 
 final class SwitcherSessionTests: XCTestCase {
@@ -270,5 +292,17 @@ final class ShortcutSpecTests: XCTestCase {
         XCTAssertFalse(ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.shift]).isValidForSwitcher)
         XCTAssertTrue(ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.control]).isValidForSwitcher)
         XCTAssertTrue(ShortcutSpec(keyCode: 50, modifiers: [.option]).isValidForSwitcher)
+    }
+
+    func testPreferencesCodableRoundTrip() throws {
+        let original = AppPreferences(
+            shortcut: ShortcutSpec(keyCode: 50, modifiers: [.control, .option]),
+            includeMinimized: false,
+            excludedBundleIDs: ["com.example.one", "com.example.two"],
+            launchAtLogin: true
+        )
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: data)
+        XCTAssertEqual(decoded, original)
     }
 }
