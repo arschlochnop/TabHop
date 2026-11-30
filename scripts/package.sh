@@ -68,6 +68,15 @@ if [[ -n "${TABHOP_SWIFT_DISABLE_SANDBOX:-}" ]]; then
     EXTRA_SWIFT_FLAGS+=(--disable-sandbox)
 fi
 
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    if ! security find-identity -v -p codesigning | grep -Fq "\"$SIGN_IDENTITY\""; then
+        echo "错误：在钥匙串中未找到代码签名证书 \"$SIGN_IDENTITY\"。" >&2
+        echo "请先参照 README 在“钥匙串访问 → 证书助理 → 创建证书”创建该代码签名证书，" >&2
+        echo "或不传 --identity 先使用 ad-hoc 签名进行本地构建。" >&2
+        exit 1
+    fi
+fi
+
 TMP_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMP_WORK"' EXIT
 
@@ -102,9 +111,9 @@ build_arch_to() {
 }
 
 mkdir -p "$OUTPUT_DIR"
-APP_DIR="$OUTPUT_DIR/$APP_NAME.app"
-rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+STAGING_APP="$TMP_WORK/$APP_NAME.app"
+FINAL_APP="$OUTPUT_DIR/$APP_NAME.app"
+mkdir -p "$STAGING_APP/Contents/MacOS" "$STAGING_APP/Contents/Resources"
 
 case "$ARCH" in
     universal)
@@ -114,10 +123,10 @@ case "$ARCH" in
         lipo -create \
             "$TMP_WORK/$APP_NAME-arm64" \
             "$TMP_WORK/$APP_NAME-x86_64" \
-            -output "$APP_DIR/Contents/MacOS/$APP_NAME"
+            -output "$STAGING_APP/Contents/MacOS/$APP_NAME"
         ;;
     arm64|x86_64)
-        build_arch_to "$ARCH" "$APP_DIR/Contents/MacOS/$APP_NAME"
+        build_arch_to "$ARCH" "$STAGING_APP/Contents/MacOS/$APP_NAME"
         ;;
     *)
         echo "不支持的架构: $ARCH（可选：universal, arm64, x86_64）" >&2
@@ -125,15 +134,15 @@ case "$ARCH" in
         ;;
 esac
 
-chmod +x "$APP_DIR/Contents/MacOS/$APP_NAME"
+chmod +x "$STAGING_APP/Contents/MacOS/$APP_NAME"
 
 echo "==> 生成应用图标 AppIcon.icns..."
 TMP_ICONSET="$TMP_WORK/TabHop.iconset"
 swift "$ROOT_DIR/scripts/generate_icon.swift" "$TMP_ICONSET"
-iconutil -c icns "$TMP_ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+iconutil -c icns "$TMP_ICONSET" -o "$STAGING_APP/Contents/Resources/AppIcon.icns"
 
 echo "==> 写入 Info.plist..."
-cat > "$APP_DIR/Contents/Info.plist" <<EOF
+cat > "$STAGING_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -168,16 +177,19 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> 对 $APP_DIR 签名 (identity: $SIGN_IDENTITY)..."
+echo "==> 对 $APP_NAME.app 签名 (identity: $SIGN_IDENTITY)..."
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
-    codesign --force --deep --sign - "$APP_DIR"
+    codesign --force --deep --sign - "$STAGING_APP"
     echo "提示：当前为 ad-hoc 签名，重新构建后辅助功能权限会失效。可使用 --identity \"证书名\" 保持权限稳定。"
 else
-    codesign --force --deep --timestamp=none --sign "$SIGN_IDENTITY" "$APP_DIR"
+    codesign --force --deep --timestamp=none --sign "$SIGN_IDENTITY" "$STAGING_APP"
 fi
 
 echo "==> 校验构建产物..."
-lipo -info "$APP_DIR/Contents/MacOS/$APP_NAME"
-codesign --verify --deep --strict "$APP_DIR"
+lipo -info "$STAGING_APP/Contents/MacOS/$APP_NAME"
+codesign --verify --deep --strict "$STAGING_APP"
 
-echo "完成: $APP_DIR"
+rm -rf "$FINAL_APP"
+mv "$STAGING_APP" "$FINAL_APP"
+
+echo "完成: $FINAL_APP"
