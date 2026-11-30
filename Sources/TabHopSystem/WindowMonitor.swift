@@ -499,19 +499,31 @@ public final class WindowMonitor: @unchecked Sendable {
         AXUtilities.setTimeout(windowElement)
 
         let role = AXUtilities.copyString(windowElement, attribute: kAXRoleAttribute)
+        guard role == kAXWindowRole else {
+            return nil
+        }
+
         let subrole = AXUtilities.copyString(windowElement, attribute: kAXSubroleAttribute)
+        if let subrole, !subrole.isEmpty, !WindowFilter.allowedSubroles.contains(subrole) {
+            return nil
+        }
+
         let title = AXUtilities.copyString(windowElement, attribute: kAXTitleAttribute) ?? ""
         let isMinimized = AXUtilities.copyBool(windowElement, attribute: kAXMinimizedAttribute) ?? false
-        let isFullScreen = AXUtilities.isFullScreen(windowElement)
 
-        let origin = AXUtilities.copyCGPoint(windowElement, attribute: kAXPositionAttribute) ?? .zero
-        let size = AXUtilities.copyCGSize(windowElement, attribute: kAXSizeAttribute) ?? .zero
-        let frame = WindowRect(
-            x: Double(origin.x),
-            y: Double(origin.y),
-            width: Double(size.width),
-            height: Double(size.height)
-        )
+        let frame: WindowRect
+        if isMinimized {
+            frame = .zero
+        } else {
+            let origin = AXUtilities.copyCGPoint(windowElement, attribute: kAXPositionAttribute) ?? .zero
+            let size = AXUtilities.copyCGSize(windowElement, attribute: kAXSizeAttribute) ?? .zero
+            frame = WindowRect(
+                x: Double(origin.x),
+                y: Double(origin.y),
+                width: Double(size.width),
+                height: Double(size.height)
+            )
+        }
 
         let id = registry.id(for: windowElement, pid: app.pid)
 
@@ -540,7 +552,7 @@ public final class WindowMonitor: @unchecked Sendable {
             role: role,
             subrole: subrole,
             isMinimized: isMinimized,
-            isFullScreen: isFullScreen,
+            isFullScreen: false,
             frame: frame,
             isOnCurrentSpace: isOnCurrentSpace,
             isAppHidden: app.isHidden

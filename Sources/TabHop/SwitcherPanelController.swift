@@ -8,7 +8,8 @@ import TabHopCore
 final class SwitcherViewModel {
     var items: [WindowItem] = []
     var selectedIndex: Int = 0
-    var maxColumns: Int = 6
+    var maxColumns: Int = 1
+    var panelSize: CGSize = CGSize(width: 180, height: 136)
     var iconProvider: (pid_t) -> NSImage? = { _ in nil }
 }
 
@@ -49,7 +50,6 @@ private struct WindowTileView: View {
                 }
 
                 if item.isMinimized {
-                    // Self-drawn tiny minimize pill badge
                     RoundedRectangle(cornerRadius: 4)
                         .fill(Color.black.opacity(0.75))
                         .overlay(
@@ -110,12 +110,13 @@ enum SwitcherLayout {
         return min(count, fitPerRow)
     }
 
-    static func panelSize(forItemCount count: Int, columns: Int) -> CGSize {
+    static func panelSize(forItemCount count: Int, columns: Int, maxHeight: CGFloat) -> CGSize {
         let safeCols = max(1, columns)
         let rows = max(1, Int(ceil(Double(count) / Double(safeCols))))
         let width = CGFloat(safeCols) * tileWidth + CGFloat(max(0, safeCols - 1)) * spacing + padding * 2
-        let height = CGFloat(rows) * tileHeight + CGFloat(max(0, rows - 1)) * spacing + padding * 2
-        return CGSize(width: width, height: height)
+        let idealHeight = CGFloat(rows) * tileHeight + CGFloat(max(0, rows - 1)) * spacing + padding * 2
+        let clampedHeight = min(idealHeight, max(tileHeight + padding * 2, maxHeight))
+        return CGSize(width: width, height: clampedHeight)
     }
 }
 
@@ -140,6 +141,7 @@ private struct SwitcherGridView: View {
             }
             .padding(SwitcherLayout.padding)
         }
+        .frame(width: viewModel.panelSize.width, height: viewModel.panelSize.height)
         .background(VisualEffectBackground())
         .overlay(
             RoundedRectangle(cornerRadius: 16)
@@ -157,20 +159,23 @@ final class SwitcherPanelController {
     init(iconProvider: @escaping (pid_t) -> NSImage?) {
         viewModel.iconProvider = iconProvider
         hostingView = NSHostingView(rootView: SwitcherGridView(viewModel: viewModel))
+        hostingView.sizingOptions = []
 
         let p = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 140),
+            contentRect: NSRect(x: 0, y: 0, width: 180, height: 136),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        p.level = .floating
+        p.level = .statusBar
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
         p.isMovable = false
         p.hidesOnDeactivate = false
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         p.contentView = hostingView
         self.panel = p
     }
@@ -181,44 +186,19 @@ final class SwitcherPanelController {
 
     func show(items: [WindowItem], selectedIndex: Int) {
         let targetScreen = screenUnderMouse() ?? NSScreen.main ?? NSScreen.screens.first
-        let visibleFrame = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-
-        let columns = SwitcherLayout.columns(forItemCount: items.count, screenVisibleWidth: visibleFrame.width)
-        viewModel.maxColumns = columns
-        viewModel.items = items
-        viewModel.selectedIndex = selectedIndex
-
-        let size = SwitcherLayout.panelSize(forItemCount: items.count, columns: columns)
-        let clampedHeight = min(size.height, max(SwitcherLayout.tileHeight + SwitcherLayout.padding * 2, visibleFrame.height * 0.78))
-        let clampedSize = CGSize(width: size.width, height: clampedHeight)
-        let origin = CGPoint(
-            x: visibleFrame.midX - clampedSize.width / 2,
-            y: visibleFrame.midY - clampedSize.height / 2
-        )
-
-        panel.setFrame(NSRect(origin: origin, size: clampedSize), display: true)
+        applyLayout(items: items, selectedIndex: selectedIndex, on: targetScreen)
         panel.orderFrontRegardless()
     }
 
     func update(items: [WindowItem], selectedIndex: Int) {
         guard panel.isVisible else { return }
         let countChanged = viewModel.items.count != items.count
-        viewModel.items = items
-        viewModel.selectedIndex = selectedIndex
-
         if countChanged {
             let currentScreen = panel.screen ?? screenUnderMouse() ?? NSScreen.main
-            let visibleFrame = currentScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let columns = SwitcherLayout.columns(forItemCount: items.count, screenVisibleWidth: visibleFrame.width)
-            viewModel.maxColumns = columns
-            let size = SwitcherLayout.panelSize(forItemCount: items.count, columns: columns)
-            let clampedHeight = min(size.height, max(SwitcherLayout.tileHeight + SwitcherLayout.padding * 2, visibleFrame.height * 0.78))
-            let clampedSize = CGSize(width: size.width, height: clampedHeight)
-            let origin = CGPoint(
-                x: visibleFrame.midX - clampedSize.width / 2,
-                y: visibleFrame.midY - clampedSize.height / 2
-            )
-            panel.setFrame(NSRect(origin: origin, size: clampedSize), display: true)
+            applyLayout(items: items, selectedIndex: selectedIndex, on: currentScreen)
+        } else {
+            viewModel.items = items
+            viewModel.selectedIndex = selectedIndex
         }
     }
 
@@ -226,12 +206,34 @@ final class SwitcherPanelController {
         panel.orderOut(nil)
     }
 
+    private func applyLayout(items: [WindowItem], selectedIndex: Int, on screen: NSScreen?) {
+        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let columns = SwitcherLayout.columns(forItemCount: items.count, screenVisibleWidth: visibleFrame.width)
+        let size = SwitcherLayout.panelSize(
+            forItemCount: items.count,
+            columns: columns,
+            maxHeight: visibleFrame.height * 0.78
+        )
+
+        viewModel.maxColumns = columns
+        viewModel.panelSize = size
+        viewModel.items = items
+        viewModel.selectedIndex = selectedIndex
+
+        let origin = CGPoint(
+            x: visibleFrame.midX - size.width / 2,
+            y: visibleFrame.midY - size.height / 2
+        )
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        hostingView.frame = NSRect(origin: .zero, size: size)
+        hostingView.layoutSubtreeIfNeeded()
+    }
+
     private func screenUnderMouse() -> NSScreen? {
         let mouseLocation = NSEvent.mouseLocation
         if let exact = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) {
             return exact
         }
-        // Fallback for boundary edge pixels on multi-monitor setups: pick nearest screen frame.
         return NSScreen.screens.min { lhs, rhs in
             squaredDistance(from: mouseLocation, to: lhs.frame) < squaredDistance(from: mouseLocation, to: rhs.frame)
         }
