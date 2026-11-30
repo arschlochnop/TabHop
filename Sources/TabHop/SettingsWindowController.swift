@@ -1,0 +1,387 @@
+import AppKit
+import Carbon.HIToolbox
+import Observation
+import SwiftUI
+import TabHopCore
+import UniformTypeIdentifiers
+
+@MainActor
+@Observable
+final class SettingsViewModel {
+    struct ExcludedAppRow: Identifiable, Equatable {
+        let bundleID: String
+        let displayName: String
+        let icon: NSImage?
+
+        var id: String { bundleID }
+    }
+
+    var shortcut: ShortcutSpec = .defaultShortcut
+    var isRecordingShortcut = false
+    var shortcutError: String?
+
+    var launchAtLogin = false
+    var launchAtLoginError: String?
+
+    var includeMinimized = true
+    var excludedApps: [ExcludedAppRow] = []
+
+    var onUpdateShortcut: ((ShortcutSpec) -> Bool)?
+    var onSuspendHotkeys: ((Bool) -> Void)?
+    var onToggleLaunchAtLogin: ((Bool) throws -> Void)?
+    var onToggleIncludeMinimized: ((Bool) -> Void)?
+    var onUpdateExcludedBundleIDs: (([String]) -> Void)?
+
+    private var keyMonitor: Any?
+
+    func load(from preferences: AppPreferences) {
+        shortcut = preferences.shortcut
+        launchAtLogin = preferences.launchAtLogin
+        includeMinimized = preferences.includeMinimized
+        excludedApps = preferences.excludedBundleIDs.map(Self.resolveAppRow(bundleID:))
+        shortcutError = nil
+        launchAtLoginError = nil
+    }
+
+    func toggleRecording() {
+        if isRecordingShortcut {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+
+    func startRecording() {
+        guard !isRecordingShortcut else { return }
+        isRecordingShortcut = true
+        shortcutError = nil
+        onSuspendHotkeys?(true)
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.handleRecordedKeyDown(event)
+            }
+            return nil
+        }
+    }
+
+    func stopRecording() {
+        guard isRecordingShortcut else { return }
+        isRecordingShortcut = false
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        onSuspendHotkeys?(false)
+    }
+
+    func resetShortcutToDefault() {
+        stopRecording()
+        shortcutError = nil
+        if onUpdateShortcut?(.defaultShortcut) == true {
+            shortcut = .defaultShortcut
+        } else {
+            shortcutError = "注册默认快捷键 ⌥Tab 失败，可能与其他应用冲突"
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginError = nil
+        do {
+            try onToggleLaunchAtLogin?(enabled)
+            launchAtLogin = enabled
+        } catch {
+            launchAtLogin = !enabled
+            launchAtLoginError = "无法更新开机自启（请从 TabHop.app 启动后重试）"
+        }
+    }
+
+    func setIncludeMinimized(_ include: Bool) {
+        includeMinimized = include
+        onToggleIncludeMinimized?(include)
+    }
+
+    func addExcludedApp(bundleID: String) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !excludedApps.contains(where: { $0.bundleID == trimmed }) else { return }
+        excludedApps.append(Self.resolveAppRow(bundleID: trimmed))
+        excludedApps.sort { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        onUpdateExcludedBundleIDs?(excludedApps.map(\.bundleID))
+    }
+
+    func removeExcludedApp(bundleID: String) {
+        excludedApps.removeAll { $0.bundleID == bundleID }
+        onUpdateExcludedBundleIDs?(excludedApps.map(\.bundleID))
+    }
+
+    func runningCandidateApps() -> [(bundleID: String, name: String)] {
+        let excludedSet = Set(excludedApps.map(\.bundleID))
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        var seen = Set<String>()
+        var result: [(String, String)] = []
+
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  app.processIdentifier != selfPID,
+                  let bundleID = app.bundleIdentifier,
+                  !excludedSet.contains(bundleID),
+                  seen.insert(bundleID).inserted
+            else { continue }
+            result.append((bundleID, app.localizedName ?? bundleID))
+        }
+        return result.sorted { $0.1.localizedCaseInsensitiveCompare($1.1) == .orderedAscending }
+    }
+
+    func chooseAppFromDisk() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要排除的应用"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                if let bundleID = Bundle(url: url)?.bundleIdentifier {
+                    addExcludedApp(bundleID: bundleID)
+                }
+            }
+        }
+    }
+
+    private func handleRecordedKeyDown(_ event: NSEvent) {
+        let keyCode = UInt32(event.keyCode)
+        let mods = extractModifiers(from: event.modifierFlags)
+
+        // Bare Escape cancels recording.
+        if keyCode == UInt32(kVK_Escape) && mods.isEmpty {
+            stopRecording()
+            return
+        }
+
+        let candidate = ShortcutSpec(keyCode: keyCode, modifiers: mods)
+        guard candidate.isValidForSwitcher else {
+            shortcutError = "快捷键需包含 ⌥ / ⌃ / ⌘ 之一，且不能使用系统保留的 ⌘Tab"
+            return
+        }
+
+        stopRecording()
+        if onUpdateShortcut?(candidate) == true {
+            shortcut = candidate
+            shortcutError = nil
+        } else {
+            shortcutError = "无法注册 \(ShortcutFormatter.displayString(for: candidate))，可能已被其他应用占用"
+        }
+    }
+
+    private func extractModifiers(from flags: NSEvent.ModifierFlags) -> ShortcutModifiers {
+        var result: ShortcutModifiers = []
+        if flags.contains(.option) { result.insert(.option) }
+        if flags.contains(.command) { result.insert(.command) }
+        if flags.contains(.control) { result.insert(.control) }
+        if flags.contains(.shift) { result.insert(.shift) }
+        return result
+    }
+
+    private static func resolveAppRow(bundleID: String) -> ExcludedAppRow {
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let name = FileManager.default.displayName(atPath: appURL.path)
+            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+            return ExcludedAppRow(bundleID: bundleID, displayName: name, icon: icon)
+        }
+        return ExcludedAppRow(bundleID: bundleID, displayName: bundleID, icon: nil)
+    }
+}
+
+private struct SettingsView: View {
+    var viewModel: SettingsViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // 1. Shortcut
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("切换快捷键")
+                        .frame(width: 110, alignment: .leading)
+
+                    Button(action: { viewModel.toggleRecording() }) {
+                        Text(
+                            viewModel.isRecordingShortcut
+                                ? "请按下快捷键（Esc 取消）"
+                                : ShortcutFormatter.displayString(for: viewModel.shortcut)
+                        )
+                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                        .frame(minWidth: 130)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(viewModel.isRecordingShortcut ? .accentColor : nil)
+
+                    if viewModel.shortcut != .defaultShortcut {
+                        Button("恢复默认") {
+                            viewModel.resetShortcutToDefault()
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+                }
+
+                if let error = viewModel.shortcutError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(.leading, 114)
+                }
+            }
+
+            Divider()
+
+            // 2. Launch at login
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(
+                    "开机自启",
+                    isOn: Binding(
+                        get: { viewModel.launchAtLogin },
+                        set: { viewModel.setLaunchAtLogin($0) }
+                    )
+                )
+
+                if let error = viewModel.launchAtLoginError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            // 3. Include minimized windows
+            Toggle(
+                "包含最小化窗口",
+                isOn: Binding(
+                    get: { viewModel.includeMinimized },
+                    set: { viewModel.setIncludeMinimized($0) }
+                )
+            )
+
+            Divider()
+
+            // 4. Excluded apps
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("排除的应用")
+                        .font(.headline)
+                    Spacer()
+
+                    let candidates = viewModel.runningCandidateApps()
+                    if !candidates.isEmpty {
+                        Menu("添加运行中应用") {
+                            ForEach(candidates, id: \.bundleID) { candidate in
+                                Button(candidate.name) {
+                                    viewModel.addExcludedApp(bundleID: candidate.bundleID)
+                                }
+                            }
+                        }
+                        .menuStyle(.borderedButton)
+                        .fixedSize()
+                    }
+
+                    Button("选择应用…") {
+                        viewModel.chooseAppFromDisk()
+                    }
+                }
+
+                Group {
+                    if viewModel.excludedApps.isEmpty {
+                        Text("暂无排除的应用")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 110)
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 4) {
+                                ForEach(viewModel.excludedApps) { app in
+                                    HStack(spacing: 10) {
+                                        if let icon = app.icon {
+                                            Image(nsImage: icon)
+                                                .resizable()
+                                                .frame(width: 20, height: 20)
+                                        } else {
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .fill(Color.secondary.opacity(0.25))
+                                                .frame(width: 20, height: 20)
+                                        }
+
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(app.displayName)
+                                                .font(.callout)
+                                                .lineLimit(1)
+                                            Text(app.bundleID)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+
+                                        Spacer()
+
+                                        Button("移除") {
+                                            viewModel.removeExcludedApp(bundleID: app.bundleID)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                }
+                            }
+                        }
+                        .frame(height: 130)
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+                )
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+}
+
+@MainActor
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    let viewModel = SettingsViewModel()
+    private var window: NSWindow?
+
+    func show(preferences: AppPreferences) {
+        viewModel.load(from: preferences)
+
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+
+        let hosting = NSHostingController(rootView: SettingsView(viewModel: viewModel))
+        let win = NSWindow(contentViewController: hosting)
+        win.title = "TabHop 设置"
+        win.styleMask = [.titled, .closable]
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        self.window = win
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        viewModel.stopRecording()
+        window = nil
+    }
+}

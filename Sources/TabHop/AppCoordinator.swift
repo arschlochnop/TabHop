@@ -14,6 +14,7 @@ final class AppCoordinator {
     private let hotkeyController = HotkeyController()
     private let statusBarController = StatusBarController()
     private let onboardingController = OnboardingWindowController()
+    private let settingsController = SettingsWindowController()
     private lazy var switcherPanel = SwitcherPanelController { [weak self] pid in
         self?.windowMonitor.icon(forPID: pid)
     }
@@ -28,6 +29,7 @@ final class AppCoordinator {
         preferences = preferencesStore.load()
         preferences.launchAtLogin = loginItemManager.isEnabled
         applyFilterPreferences()
+        statusBarController.updateShortcutDisplay(ShortcutFormatter.displayString(for: preferences.shortcut))
 
         wireCallbacks()
 
@@ -75,12 +77,16 @@ final class AppCoordinator {
     @discardableResult
     func updateShortcut(_ shortcut: ShortcutSpec) -> Bool {
         guard shortcut.isValidForSwitcher else { return false }
+        let previous = preferences.shortcut
+        if permissionMonitor.isTrusted && !isHotkeySuspended {
+            guard hotkeyController.register(shortcut: shortcut) else {
+                _ = hotkeyController.register(shortcut: previous)
+                return false
+            }
+        }
         preferences.shortcut = shortcut
         preferencesStore.save(preferences)
-
-        if permissionMonitor.isTrusted && !isHotkeySuspended {
-            return hotkeyController.register(shortcut: shortcut)
-        }
+        statusBarController.updateShortcutDisplay(ShortcutFormatter.displayString(for: shortcut))
         return true
     }
 
@@ -163,6 +169,22 @@ final class AppCoordinator {
         onboardingController.onClose = { [weak self] in
             self?.permissionMonitor.setOnboardingMonitoringActive(false)
         }
+
+        settingsController.viewModel.onUpdateShortcut = { [weak self] spec in
+            self?.updateShortcut(spec) ?? false
+        }
+        settingsController.viewModel.onSuspendHotkeys = { [weak self] suspended in
+            self?.setHotkeysSuspended(suspended)
+        }
+        settingsController.viewModel.onToggleLaunchAtLogin = { [weak self] enabled in
+            try self?.setLaunchAtLogin(enabled)
+        }
+        settingsController.viewModel.onToggleIncludeMinimized = { [weak self] include in
+            self?.setIncludeMinimized(include)
+        }
+        settingsController.viewModel.onUpdateExcludedBundleIDs = { [weak self] bundleIDs in
+            self?.setExcludedBundleIDs(bundleIDs)
+        }
     }
 
     private func applyFilterPreferences() {
@@ -199,13 +221,7 @@ final class AppCoordinator {
     }
 
     private func openSettingsWindow() {
-        let alert = NSAlert()
-        alert.messageText = "TabHop 设置"
-        alert.informativeText = "设置窗口即将接入。"
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "好的")
-        NSApp.activate()
-        alert.runModal()
+        settingsController.show(preferences: currentPreferences())
     }
 
     // MARK: - Switcher Session Handling

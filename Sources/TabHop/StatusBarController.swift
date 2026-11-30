@@ -5,6 +5,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private var isPermissionTrusted = true
+    private var shortcutDisplayText = "⌥Tab"
 
     var onOpenPermissions: (() -> Void)?
     var onOpenSettings: (() -> Void)?
@@ -19,17 +20,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         updatePermissionState(isTrusted: true)
     }
 
+    func updateShortcutDisplay(_ text: String) {
+        shortcutDisplayText = text
+        refreshToolTip()
+    }
+
     func updatePermissionState(isTrusted: Bool) {
         isPermissionTrusted = isTrusted
         if let button = statusItem.button {
             button.image = isTrusted
                 ? StatusBarIcon.makeNormalIcon()
                 : StatusBarIcon.makePermissionWarningIcon()
-            button.toolTip = isTrusted
-                ? "TabHop — 按 ⌥Tab 切换窗口"
-                : "TabHop — 需要辅助功能权限"
         }
+        refreshToolTip()
         rebuildMenu()
+    }
+
+    private func refreshToolTip() {
+        statusItem.button?.toolTip = isPermissionTrusted
+            ? "TabHop — 按 \(shortcutDisplayText) 切换窗口"
+            : "TabHop — 需要辅助功能权限"
     }
 
     func menuWillOpen(_ menu: NSMenu) {
