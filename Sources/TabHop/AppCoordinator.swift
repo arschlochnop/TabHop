@@ -4,6 +4,10 @@ import TabHopSystem
 
 @MainActor
 final class AppCoordinator {
+    private static let quickTapDelay: TimeInterval = 0.15
+
+    private let preferencesStore = PreferencesStore()
+    private let loginItemManager = LoginItemManager()
     private let permissionMonitor = AccessibilityPermissionMonitor()
     private let windowMonitor = WindowMonitor()
     private lazy var windowActivator = WindowActivator(registry: windowMonitor.registry)
@@ -14,10 +18,17 @@ final class AppCoordinator {
         self?.windowMonitor.icon(forPID: pid)
     }
 
+    private var preferences: AppPreferences = AppPreferences()
     private var session = SwitcherSession()
+    private var quickTapWorkItem: DispatchWorkItem?
     private var activeAppObserver: NSObjectProtocol?
+    private var isHotkeySuspended = false
 
     func start() {
+        preferences = preferencesStore.load()
+        preferences.launchAtLogin = loginItemManager.isEnabled
+        applyFilterPreferences()
+
         wireCallbacks()
 
         let trusted = permissionMonitor.refreshNow()
@@ -25,7 +36,8 @@ final class AppCoordinator {
 
         if trusted {
             activateMonitoringAndHotkeys()
-        } else {
+        } else if !LoginItemManager.wasLaunchedAsLoginItem() {
+            // Never pop up windows when launched automatically at login.
             showOnboarding()
         }
 
@@ -42,6 +54,7 @@ final class AppCoordinator {
     }
 
     func stop() {
+        cancelQuickTapTimer()
         if let activeAppObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activeAppObserver)
             self.activeAppObserver = nil
@@ -50,6 +63,56 @@ final class AppCoordinator {
         windowMonitor.stop()
         switcherPanel.hide()
     }
+
+    // MARK: - Preferences API (used by Settings UI)
+
+    func currentPreferences() -> AppPreferences {
+        var copy = preferences
+        copy.launchAtLogin = loginItemManager.isEnabled
+        return copy
+    }
+
+    @discardableResult
+    func updateShortcut(_ shortcut: ShortcutSpec) -> Bool {
+        guard shortcut.isValidForSwitcher else { return false }
+        preferences.shortcut = shortcut
+        preferencesStore.save(preferences)
+
+        if permissionMonitor.isTrusted && !isHotkeySuspended {
+            return hotkeyController.register(shortcut: shortcut)
+        }
+        return true
+    }
+
+    func setHotkeysSuspended(_ suspended: Bool) {
+        isHotkeySuspended = suspended
+        if suspended {
+            cancelActiveSession()
+            hotkeyController.unregisterAll()
+        } else if permissionMonitor.isTrusted {
+            _ = hotkeyController.register(shortcut: preferences.shortcut)
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) throws {
+        try loginItemManager.setEnabled(enabled)
+        preferences.launchAtLogin = loginItemManager.isEnabled
+        preferencesStore.save(preferences)
+    }
+
+    func setIncludeMinimized(_ include: Bool) {
+        preferences.includeMinimized = include
+        preferencesStore.save(preferences)
+        applyFilterPreferences()
+    }
+
+    func setExcludedBundleIDs(_ bundleIDs: [String]) {
+        preferences.excludedBundleIDs = bundleIDs
+        preferencesStore.save(preferences)
+        applyFilterPreferences()
+    }
+
+    // MARK: - Wiring
 
     private func wireCallbacks() {
         permissionMonitor.onStatusChanged = { [weak self] trusted in
@@ -85,7 +148,7 @@ final class AppCoordinator {
         }
 
         statusBarController.onOpenSettings = { [weak self] in
-            self?.showPhase1SettingsPlaceholder()
+            self?.openSettingsWindow()
         }
 
         statusBarController.onQuit = {
@@ -100,6 +163,14 @@ final class AppCoordinator {
         onboardingController.onClose = { [weak self] in
             self?.permissionMonitor.setOnboardingMonitoringActive(false)
         }
+    }
+
+    private func applyFilterPreferences() {
+        let config = WindowFilterConfig(
+            includeMinimized: preferences.includeMinimized,
+            excludedBundleIDs: Set(preferences.excludedBundleIDs)
+        )
+        windowMonitor.updateFilterConfig(config)
     }
 
     private func handlePermissionChanged(isTrusted: Bool) {
@@ -117,7 +188,9 @@ final class AppCoordinator {
 
     private func activateMonitoringAndHotkeys() {
         windowMonitor.start()
-        _ = hotkeyController.register(shortcut: .defaultShortcut)
+        if !isHotkeySuspended {
+            _ = hotkeyController.register(shortcut: preferences.shortcut)
+        }
     }
 
     private func showOnboarding() {
@@ -125,10 +198,10 @@ final class AppCoordinator {
         onboardingController.show()
     }
 
-    private func showPhase1SettingsPlaceholder() {
+    private func openSettingsWindow() {
         let alert = NSAlert()
         alert.messageText = "TabHop 设置"
-        alert.informativeText = "设置窗口将在第二阶段实现。当前快捷键为 ⌥Tab（反向 ⌥⇧Tab）。"
+        alert.informativeText = "设置窗口即将接入。"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "好的")
         NSApp.activate()
@@ -160,11 +233,16 @@ final class AppCoordinator {
     private func handleStepOrBegin(direction: SwitcherSession.Direction) {
         if !session.isActive {
             let items = windowMonitor.currentWindows()
-            // Phase 1 shows the panel immediately; Phase 2 enables the 150ms quick-tap threshold.
-            let result = session.begin(items: items, direction: direction, quickTapEnabled: false)
-            if result == .showPanel {
+            let result = session.begin(items: items, direction: direction, quickTapEnabled: true)
+            switch result {
+            case .armQuickTapTimer:
+                hotkeyController.beginSessionTracking()
+                armQuickTapTimer()
+            case .showPanel:
                 hotkeyController.beginSessionTracking()
                 switcherPanel.show(items: session.items, selectedIndex: session.selectedIndex)
+            default:
+                break
             }
         } else {
             handleStepOnly(direction: direction)
@@ -176,6 +254,7 @@ final class AppCoordinator {
         let result = session.step(direction)
         switch result {
         case .showPanel:
+            cancelQuickTapTimer()
             switcherPanel.show(items: session.items, selectedIndex: session.selectedIndex)
         case .selectionChanged:
             switcherPanel.update(items: session.items, selectedIndex: session.selectedIndex)
@@ -184,8 +263,31 @@ final class AppCoordinator {
         }
     }
 
+    private func armQuickTapTimer() {
+        cancelQuickTapTimer()
+        let workItem = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleQuickTapTimerFired()
+            }
+        }
+        quickTapWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.quickTapDelay, execute: workItem)
+    }
+
+    private func cancelQuickTapTimer() {
+        quickTapWorkItem?.cancel()
+        quickTapWorkItem = nil
+    }
+
+    private func handleQuickTapTimerFired() {
+        quickTapWorkItem = nil
+        guard session.quickTapTimerFired() == .showPanel else { return }
+        switcherPanel.show(items: session.items, selectedIndex: session.selectedIndex)
+    }
+
     private func handleModifiersReleased() {
         guard session.isActive else { return }
+        cancelQuickTapTimer()
         let result = session.commit()
         switcherPanel.hide()
 
@@ -203,6 +305,7 @@ final class AppCoordinator {
     }
 
     private func cancelActiveSession() {
+        cancelQuickTapTimer()
         _ = session.cancel()
         hotkeyController.endSessionTracking()
         switcherPanel.hide()
@@ -213,8 +316,11 @@ final class AppCoordinator {
         let result = session.updateItems(items)
         switch result {
         case .selectionChanged:
-            switcherPanel.update(items: session.items, selectedIndex: session.selectedIndex)
+            if session.phase == .visible {
+                switcherPanel.update(items: session.items, selectedIndex: session.selectedIndex)
+            }
         case .cancel:
+            cancelQuickTapTimer()
             hotkeyController.endSessionTracking()
             switcherPanel.hide()
         default:

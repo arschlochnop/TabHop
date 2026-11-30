@@ -128,16 +128,18 @@ private struct SwitcherGridView: View {
             count: max(1, viewModel.maxColumns)
         )
 
-        LazyVGrid(columns: cols, alignment: .center, spacing: SwitcherLayout.spacing) {
-            ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
-                WindowTileView(
-                    item: item,
-                    icon: viewModel.iconProvider(item.pid),
-                    isSelected: index == viewModel.selectedIndex
-                )
+        ScrollView(.vertical, showsIndicators: false) {
+            LazyVGrid(columns: cols, alignment: .center, spacing: SwitcherLayout.spacing) {
+                ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
+                    WindowTileView(
+                        item: item,
+                        icon: viewModel.iconProvider(item.pid),
+                        isSelected: index == viewModel.selectedIndex
+                    )
+                }
             }
+            .padding(SwitcherLayout.padding)
         }
-        .padding(SwitcherLayout.padding)
         .background(VisualEffectBackground())
         .overlay(
             RoundedRectangle(cornerRadius: 16)
@@ -187,12 +189,14 @@ final class SwitcherPanelController {
         viewModel.selectedIndex = selectedIndex
 
         let size = SwitcherLayout.panelSize(forItemCount: items.count, columns: columns)
+        let clampedHeight = min(size.height, max(SwitcherLayout.tileHeight + SwitcherLayout.padding * 2, visibleFrame.height * 0.78))
+        let clampedSize = CGSize(width: size.width, height: clampedHeight)
         let origin = CGPoint(
-            x: visibleFrame.midX - size.width / 2,
-            y: visibleFrame.midY - size.height / 2
+            x: visibleFrame.midX - clampedSize.width / 2,
+            y: visibleFrame.midY - clampedSize.height / 2
         )
 
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        panel.setFrame(NSRect(origin: origin, size: clampedSize), display: true)
         panel.orderFrontRegardless()
     }
 
@@ -208,11 +212,13 @@ final class SwitcherPanelController {
             let columns = SwitcherLayout.columns(forItemCount: items.count, screenVisibleWidth: visibleFrame.width)
             viewModel.maxColumns = columns
             let size = SwitcherLayout.panelSize(forItemCount: items.count, columns: columns)
+            let clampedHeight = min(size.height, max(SwitcherLayout.tileHeight + SwitcherLayout.padding * 2, visibleFrame.height * 0.78))
+            let clampedSize = CGSize(width: size.width, height: clampedHeight)
             let origin = CGPoint(
-                x: visibleFrame.midX - size.width / 2,
-                y: visibleFrame.midY - size.height / 2
+                x: visibleFrame.midX - clampedSize.width / 2,
+                y: visibleFrame.midY - clampedSize.height / 2
             )
-            panel.setFrame(NSRect(origin: origin, size: size), display: true)
+            panel.setFrame(NSRect(origin: origin, size: clampedSize), display: true)
         }
     }
 
@@ -222,6 +228,18 @@ final class SwitcherPanelController {
 
     private func screenUnderMouse() -> NSScreen? {
         let mouseLocation = NSEvent.mouseLocation
-        return NSScreen.screens.first { NSMouseInRect(mouseLocation, $0.frame, false) }
+        if let exact = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) {
+            return exact
+        }
+        // Fallback for boundary edge pixels on multi-monitor setups: pick nearest screen frame.
+        return NSScreen.screens.min { lhs, rhs in
+            squaredDistance(from: mouseLocation, to: lhs.frame) < squaredDistance(from: mouseLocation, to: rhs.frame)
+        }
+    }
+
+    private func squaredDistance(from point: NSPoint, to rect: NSRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dx * dx + dy * dy
     }
 }
