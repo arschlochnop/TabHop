@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .library(name: "TabHopCore", targets: ["TabHopCore"]),
+        .library(name: "TabHopPrivateAPI", targets: ["TabHopPrivateAPI"]),
         .library(name: "TabHopSystem", targets: ["TabHopSystem"]),
         .executable(name: "TabHop", targets: ["TabHop"]),
     ],
@@ -17,8 +18,16 @@ let package = Package(
             dependencies: []
         ),
         .target(
+            name: "TabHopPrivateAPI",
+            dependencies: [],
+            linkerSettings: [
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("CoreGraphics"),
+            ]
+        ),
+        .target(
             name: "TabHopSystem",
-            dependencies: ["TabHopCore"],
+            dependencies: ["TabHopCore", "TabHopPrivateAPI"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
@@ -28,7 +37,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "TabHop",
-            dependencies: ["TabHopCore", "TabHopSystem"],
+            dependencies: ["TabHopCore", "TabHopPrivateAPI", "TabHopSystem"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
