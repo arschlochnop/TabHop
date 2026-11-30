@@ -14,6 +14,10 @@ public struct WindowListStore: Sendable {
         records.count
     }
 
+    public var allTrackedIDs: Set<WindowID> {
+        Set(records.keys)
+    }
+
     public func record(for id: WindowID) -> WindowMetadata? {
         records[id]
     }
@@ -46,8 +50,11 @@ public struct WindowListStore: Sendable {
         }
     }
 
-    public mutating func promoteToFront(_ id: WindowID) {
-        guard records[id] != nil else { return }
+    /// Promotes a window to the front of MRU order.
+    /// Pass `isOwnerAppActive: false` when handling background app focus notifications so an
+    /// inactive app cannot hijack MRU position 0.
+    public mutating func promoteToFront(_ id: WindowID, isOwnerAppActive: Bool = true) {
+        guard isOwnerAppActive, records[id] != nil else { return }
         moveToFrontInMRU(id)
     }
 
@@ -59,9 +66,22 @@ public struct WindowListStore: Sendable {
         records[id]?.isMinimized = isMinimized
     }
 
-    public mutating func updateFrameAndSpace(id: WindowID, frame: WindowRect, isOnCurrentSpace: Bool) {
+    public mutating func updateFrameAndSpace(
+        id: WindowID,
+        frame: WindowRect,
+        isOnCurrentSpace: Bool,
+        spaceLocation: WindowSpaceLocation? = nil
+    ) {
         records[id]?.frame = frame
         records[id]?.isOnCurrentSpace = isOnCurrentSpace
+        if let spaceLocation {
+            records[id]?.spaceLocation = spaceLocation
+        }
+    }
+
+    public mutating func updateSpaceLocation(id: WindowID, spaceLocation: WindowSpaceLocation) {
+        records[id]?.spaceLocation = spaceLocation
+        records[id]?.isOnCurrentSpace = spaceLocation.isOnCurrentSpace
     }
 
     public mutating func setAppHidden(pid: Int32, isHidden: Bool) {

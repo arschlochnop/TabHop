@@ -2,17 +2,23 @@ import Foundation
 
 public struct WindowFilterConfig: Equatable, Sendable {
     public var includeMinimized: Bool
+    public var includeHiddenApps: Bool
+    public var includeOtherSpaces: Bool
     public var excludedBundleIDs: Set<String>
     public var selfPID: Int32
     public var minimumWindowSize: Double
 
     public init(
         includeMinimized: Bool = true,
+        includeHiddenApps: Bool = true,
+        includeOtherSpaces: Bool = true,
         excludedBundleIDs: Set<String> = [],
         selfPID: Int32 = -1,
         minimumWindowSize: Double = 60.0
     ) {
         self.includeMinimized = includeMinimized
+        self.includeHiddenApps = includeHiddenApps
+        self.includeOtherSpaces = includeOtherSpaces
         self.excludedBundleIDs = excludedBundleIDs
         self.selfPID = selfPID
         self.minimumWindowSize = minimumWindowSize
@@ -34,7 +40,7 @@ public enum WindowFilter {
             return false
         }
 
-        if window.isAppHidden {
+        if window.isAppHidden && !config.includeHiddenApps {
             return false
         }
 
@@ -57,11 +63,18 @@ public enum WindowFilter {
             return config.includeMinimized
         }
 
-        guard window.isOnCurrentSpace else {
+        if !window.isOnCurrentSpace && !config.includeOtherSpaces {
             return false
         }
 
-        if window.frame.width < config.minimumWindowSize || window.frame.height < config.minimumWindowSize {
+        // Hidden-app windows may report zero bounds when queried via AX while hidden,
+        // so only enforce minimumWindowSize when frame dimensions are non-zero or the app is not hidden.
+        let hasValidBounds = window.frame.width >= config.minimumWindowSize
+            && window.frame.height >= config.minimumWindowSize
+        if !hasValidBounds {
+            if window.isAppHidden && window.frame == .zero {
+                return true
+            }
             return false
         }
 

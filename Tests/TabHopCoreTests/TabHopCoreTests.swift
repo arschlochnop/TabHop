@@ -3,6 +3,7 @@ import XCTest
 
 private func makeWindow(
     id: UInt64,
+    windowNumber: UInt32? = nil,
     pid: Int32 = 100,
     bundleID: String? = "com.example.app",
     appName: String = "Example",
@@ -13,10 +14,12 @@ private func makeWindow(
     isFullScreen: Bool = false,
     frame: WindowRect = WindowRect(x: 100, y: 100, width: 800, height: 600),
     isOnCurrentSpace: Bool = true,
-    isAppHidden: Bool = false
+    isAppHidden: Bool = false,
+    spaceLocation: WindowSpaceLocation = .currentDesktop
 ) -> WindowMetadata {
     WindowMetadata(
         id: WindowID(id),
+        windowNumber: windowNumber ?? UInt32(id),
         pid: pid,
         bundleIdentifier: bundleID,
         appName: appName,
@@ -27,7 +30,8 @@ private func makeWindow(
         isFullScreen: isFullScreen,
         frame: frame,
         isOnCurrentSpace: isOnCurrentSpace,
-        isAppHidden: isAppHidden
+        isAppHidden: isAppHidden,
+        spaceLocation: spaceLocation
     )
 }
 
@@ -63,7 +67,23 @@ final class WindowFilterTests: XCTestCase {
         XCTAssertFalse(WindowFilter.shouldInclude(minimized, config: WindowFilterConfig(includeMinimized: false)))
     }
 
-    func testFiltersNonStandardAndHiddenWindows() {
+    func testFullModeIncludesOtherSpacesAndHiddenApps() {
+        let fullConfig = WindowFilterConfig(includeMinimized: true, includeHiddenApps: true, includeOtherSpaces: true)
+        let otherSpaceWin = makeWindow(id: 1, isOnCurrentSpace: false, spaceLocation: .otherDesktop(2))
+        let otherFullscreenWin = makeWindow(id: 2, isFullScreen: true, isOnCurrentSpace: false, spaceLocation: .fullscreen(isCurrent: false))
+        let hiddenAppWin = makeWindow(id: 3, frame: .zero, isOnCurrentSpace: false, isAppHidden: true)
+
+        XCTAssertTrue(WindowFilter.shouldInclude(otherSpaceWin, config: fullConfig))
+        XCTAssertTrue(WindowFilter.shouldInclude(otherFullscreenWin, config: fullConfig))
+        XCTAssertTrue(WindowFilter.shouldInclude(hiddenAppWin, config: fullConfig))
+
+        let fallbackConfig = WindowFilterConfig(includeMinimized: true, includeHiddenApps: false, includeOtherSpaces: false)
+        XCTAssertFalse(WindowFilter.shouldInclude(otherSpaceWin, config: fallbackConfig))
+        XCTAssertFalse(WindowFilter.shouldInclude(otherFullscreenWin, config: fallbackConfig))
+        XCTAssertFalse(WindowFilter.shouldInclude(hiddenAppWin, config: fallbackConfig))
+    }
+
+    func testFiltersNonStandardWindows() {
         let config = WindowFilterConfig(minimumWindowSize: 60)
 
         XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 1, role: "AXApplication"), config: config))
@@ -73,18 +93,23 @@ final class WindowFilterTests: XCTestCase {
         XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 5, title: "   ", subrole: nil), config: config))
         XCTAssertTrue(WindowFilter.shouldInclude(makeWindow(id: 6, title: "SDL Game", subrole: nil), config: config))
         XCTAssertTrue(WindowFilter.shouldInclude(makeWindow(id: 7, title: "Preferences", subrole: "AXDialog"), config: config))
-        // Fullscreen windows currently visible on screen are included; off-space fullscreen windows are excluded.
-        XCTAssertTrue(WindowFilter.shouldInclude(makeWindow(id: 8, isFullScreen: true, isOnCurrentSpace: true), config: config))
-        XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 13, isFullScreen: true, isOnCurrentSpace: false), config: config))
-        XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 9, isAppHidden: true), config: config))
-        XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 10, isOnCurrentSpace: false), config: config))
         XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 11, frame: WindowRect(x: 0, y: 0, width: 40, height: 300)), config: config))
         XCTAssertFalse(WindowFilter.shouldInclude(makeWindow(id: 12, frame: WindowRect(x: 0, y: 0, width: 300, height: 20)), config: config))
     }
 
-    func testDisplayTitleFallback() {
-        let item = WindowItem(metadata: makeWindow(id: 1, appName: "Terminal", title: "  "))
+    func testDisplayTitleFallbackAndSpaceBadges() {
+        let item = WindowItem(metadata: makeWindow(id: 1, appName: "Terminal", title: "  ", spaceLocation: .otherDesktop(2)))
         XCTAssertEqual(item.displayTitle, "Terminal")
+        XCTAssertEqual(item.spaceBadgeText, "桌面 2")
+
+        let fsItem = WindowItem(metadata: makeWindow(id: 2, spaceLocation: .fullscreen(isCurrent: false)))
+        XCTAssertEqual(fsItem.spaceBadgeText, "全屏")
+
+        let currentItem = WindowItem(metadata: makeWindow(id: 3, spaceLocation: .currentDesktop))
+        XCTAssertNil(currentItem.spaceBadgeText)
+
+        let minimizedOther = WindowItem(metadata: makeWindow(id: 4, isMinimized: true, spaceLocation: .otherDesktop(3)))
+        XCTAssertNil(minimizedOther.spaceBadgeText)
     }
 }
 
@@ -98,11 +123,31 @@ final class WindowListStoreTests: XCTestCase {
         store.seedInitialWindows([w1, w2, w3], zOrderedIDs: [WindowID(3), WindowID(1), WindowID(2)])
         XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(3), WindowID(1), WindowID(2)])
 
-        store.promoteToFront(WindowID(2))
+        store.promoteToFront(WindowID(2), isOwnerAppActive: true)
         XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(2), WindowID(3), WindowID(1)])
 
-        store.promoteToFront(WindowID(1))
+        store.promoteToFront(WindowID(1), isOwnerAppActive: true)
         XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(1), WindowID(2), WindowID(3)])
+    }
+
+    func testInactiveAppFocusChangeDoesNotHijackMRU() {
+        var store = WindowListStore()
+        store.seedInitialWindows(
+            [
+                makeWindow(id: 1, pid: 10, title: "Active App"),
+                makeWindow(id: 2, pid: 20, title: "Background App"),
+                makeWindow(id: 3, pid: 30, title: "Other App"),
+            ],
+            zOrderedIDs: [WindowID(1), WindowID(2), WindowID(3)]
+        )
+
+        // Background app emits a focus change while not active -> MRU must not change.
+        store.promoteToFront(WindowID(3), isOwnerAppActive: false)
+        XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(1), WindowID(2), WindowID(3)])
+
+        // Active app promotes -> moves to front.
+        store.promoteToFront(WindowID(3), isOwnerAppActive: true)
+        XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(3), WindowID(1), WindowID(2)])
     }
 
     func testMinimizedWindowsSortedToEnd() {
@@ -142,12 +187,12 @@ final class WindowListStoreTests: XCTestCase {
         XCTAssertEqual(store.trackedCount, 1)
     }
 
-    func testReconcilePreservesMRUOrder() {
+    func testReconcilePreservesMRUOrderAndSpaceUpdates() {
         var store = WindowListStore()
         store.seedInitialWindows(
             [
                 makeWindow(id: 1, pid: 10, title: "A"),
-                makeWindow(id: 2, pid: 20, title: "B"),
+                makeWindow(id: 2, pid: 20, title: "B", spaceLocation: .otherDesktop(2)),
                 makeWindow(id: 3, pid: 30, title: "C"),
             ],
             zOrderedIDs: [WindowID(1), WindowID(2), WindowID(3)]
@@ -156,9 +201,9 @@ final class WindowListStoreTests: XCTestCase {
 
         store.reconcileAllWindows(
             [
-                makeWindow(id: 2, pid: 20, title: "B-updated"),
+                makeWindow(id: 2, pid: 20, title: "B-updated", spaceLocation: .fullscreen(isCurrent: false)),
                 makeWindow(id: 3, pid: 30, title: "C"),
-                makeWindow(id: 4, pid: 40, title: "D"),
+                makeWindow(id: 4, pid: 40, title: "D", spaceLocation: .otherDesktop(3)),
             ],
             zOrderedIDs: [WindowID(4), WindowID(2), WindowID(3)]
         )
@@ -166,10 +211,12 @@ final class WindowListStoreTests: XCTestCase {
         let items = store.orderedWindows()
         XCTAssertEqual(items.map(\.id), [WindowID(3), WindowID(2), WindowID(4)])
         XCTAssertEqual(items[1].title, "B-updated")
+        XCTAssertEqual(items[1].spaceBadgeText, "全屏")
+        XCTAssertEqual(items[2].spaceBadgeText, "桌面 3")
     }
 
     func testExcludedAppsAndHiddenToggleOnStore() {
-        var store = WindowListStore()
+        var store = WindowListStore(filterConfig: WindowFilterConfig(includeHiddenApps: false))
         store.seedInitialWindows(
             [
                 makeWindow(id: 1, pid: 10, bundleID: "com.example.a", title: "A"),
@@ -184,6 +231,10 @@ final class WindowListStoreTests: XCTestCase {
 
         store.setAppHidden(pid: 10, isHidden: true)
         XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(3)])
+
+        // Enabling includeHiddenApps immediately exposes hidden app windows.
+        store.filterConfig.includeHiddenApps = true
+        XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(1), WindowID(3)])
 
         store.setAppHidden(pid: 10, isHidden: false)
         store.filterConfig.excludedBundleIDs = []
@@ -209,7 +260,12 @@ final class SwitcherSessionTests: XCTestCase {
         var session = SwitcherSession()
         let items = sampleItems(3)
 
-        let beginResult = session.begin(items: items, direction: .forward, quickTapEnabled: false)
+        let beginResult = session.begin(
+            items: items,
+            direction: .forward,
+            quickTapEnabled: false,
+            focusedContext: .known(items[0].id)
+        )
         XCTAssertEqual(beginResult, .showPanel)
         XCTAssertEqual(session.selectedIndex, 1)
         XCTAssertEqual(session.selectedItem?.id, WindowID(2))
@@ -227,17 +283,37 @@ final class SwitcherSessionTests: XCTestCase {
         XCTAssertEqual(session.phase, .idle)
     }
 
+    func testInitialSelectionChecksIfFirstItemIsReallyFocused() {
+        var session = SwitcherSession()
+        let items = sampleItems(3)
+
+        // First item IS the currently focused window -> select second item (index 1).
+        _ = session.begin(items: items, direction: .forward, quickTapEnabled: false, focusedContext: .known(items[0].id))
+        XCTAssertEqual(session.selectedIndex, 1)
+        _ = session.cancel()
+
+        // First item is NOT the currently focused window (e.g. another window or excluded app focused) -> select index 0.
+        _ = session.begin(items: items, direction: .forward, quickTapEnabled: false, focusedContext: .known(items[2].id))
+        XCTAssertEqual(session.selectedIndex, 0)
+        _ = session.cancel()
+
+        // No focused window (e.g. Desktop focused) -> select index 0.
+        _ = session.begin(items: items, direction: .forward, quickTapEnabled: false, focusedContext: .known(nil))
+        XCTAssertEqual(session.selectedIndex, 0)
+        _ = session.cancel()
+    }
+
     func testBackwardBeginAndSingleWindow() {
         var session = SwitcherSession()
         let items = sampleItems(3)
 
-        _ = session.begin(items: items, direction: .backward, quickTapEnabled: false)
+        _ = session.begin(items: items, direction: .backward, quickTapEnabled: false, focusedContext: .known(items[0].id))
         XCTAssertEqual(session.selectedIndex, 2)
         _ = session.cancel()
         XCTAssertEqual(session.phase, .idle)
 
         let single = sampleItems(1)
-        _ = session.begin(items: single, direction: .forward, quickTapEnabled: false)
+        _ = session.begin(items: single, direction: .forward, quickTapEnabled: false, focusedContext: .known(single[0].id))
         XCTAssertEqual(session.selectedIndex, 0)
         XCTAssertEqual(session.commit(), .commit(single[0]))
     }
@@ -246,17 +322,17 @@ final class SwitcherSessionTests: XCTestCase {
         var session = SwitcherSession()
         let items = sampleItems(3)
 
-        XCTAssertEqual(session.begin(items: items, quickTapEnabled: true), .armQuickTapTimer)
+        XCTAssertEqual(session.begin(items: items, quickTapEnabled: true, focusedContext: .known(items[0].id)), .armQuickTapTimer)
         XCTAssertEqual(session.phase, .pendingShow)
         XCTAssertEqual(session.commit(), .commit(items[1]))
         XCTAssertEqual(session.phase, .idle)
 
-        XCTAssertEqual(session.begin(items: items, quickTapEnabled: true), .armQuickTapTimer)
+        XCTAssertEqual(session.begin(items: items, quickTapEnabled: true, focusedContext: .known(items[0].id)), .armQuickTapTimer)
         XCTAssertEqual(session.quickTapTimerFired(), .showPanel)
         XCTAssertEqual(session.phase, .visible)
         XCTAssertEqual(session.cancel(), .cancel)
 
-        XCTAssertEqual(session.begin(items: items, quickTapEnabled: true), .armQuickTapTimer)
+        XCTAssertEqual(session.begin(items: items, quickTapEnabled: true, focusedContext: .known(items[0].id)), .armQuickTapTimer)
         XCTAssertEqual(session.step(.forward), .showPanel)
         XCTAssertEqual(session.phase, .visible)
         XCTAssertEqual(session.selectedIndex, 2)
@@ -265,7 +341,7 @@ final class SwitcherSessionTests: XCTestCase {
     func testUpdateItemsDuringActiveSession() {
         var session = SwitcherSession()
         let items = sampleItems(4)
-        _ = session.begin(items: items, quickTapEnabled: false)
+        _ = session.begin(items: items, quickTapEnabled: false, focusedContext: .known(items[0].id))
         _ = session.step(.forward) // selected Win3 (index 2)
 
         let withoutFirst = Array(items.dropFirst())

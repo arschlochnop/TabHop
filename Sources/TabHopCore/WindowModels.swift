@@ -12,6 +12,34 @@ public struct WindowID: Hashable, Sendable, CustomStringConvertible {
     }
 }
 
+public enum WindowSpaceLocation: Equatable, Hashable, Sendable {
+    case currentDesktop
+    case otherDesktop(Int)
+    case fullscreen(isCurrent: Bool)
+
+    public var isOnCurrentSpace: Bool {
+        switch self {
+        case .currentDesktop:
+            return true
+        case .otherDesktop:
+            return false
+        case .fullscreen(let isCurrent):
+            return isCurrent
+        }
+    }
+
+    public var badgeText: String? {
+        switch self {
+        case .currentDesktop:
+            return nil
+        case .otherDesktop(let index):
+            return "桌面 \(index)"
+        case .fullscreen:
+            return "全屏"
+        }
+    }
+}
+
 public struct WindowRect: Equatable, Sendable {
     public var x: Double
     public var y: Double
@@ -37,6 +65,7 @@ public struct WindowRect: Equatable, Sendable {
 
 public struct WindowMetadata: Equatable, Sendable {
     public var id: WindowID
+    public var windowNumber: UInt32?
     public var pid: Int32
     public var bundleIdentifier: String?
     public var appName: String
@@ -48,9 +77,11 @@ public struct WindowMetadata: Equatable, Sendable {
     public var frame: WindowRect
     public var isOnCurrentSpace: Bool
     public var isAppHidden: Bool
+    public var spaceLocation: WindowSpaceLocation
 
     public init(
         id: WindowID,
+        windowNumber: UInt32? = nil,
         pid: Int32,
         bundleIdentifier: String?,
         appName: String,
@@ -61,9 +92,11 @@ public struct WindowMetadata: Equatable, Sendable {
         isFullScreen: Bool = false,
         frame: WindowRect = WindowRect(x: 0, y: 0, width: 800, height: 600),
         isOnCurrentSpace: Bool = true,
-        isAppHidden: Bool = false
+        isAppHidden: Bool = false,
+        spaceLocation: WindowSpaceLocation = .currentDesktop
     ) {
         self.id = id
+        self.windowNumber = windowNumber
         self.pid = pid
         self.bundleIdentifier = bundleIdentifier
         self.appName = appName
@@ -75,44 +108,62 @@ public struct WindowMetadata: Equatable, Sendable {
         self.frame = frame
         self.isOnCurrentSpace = isOnCurrentSpace
         self.isAppHidden = isAppHidden
+        self.spaceLocation = spaceLocation
     }
 }
 
 public struct WindowItem: Equatable, Identifiable, Sendable {
     public let id: WindowID
+    public let windowNumber: UInt32?
     public let pid: Int32
     public let bundleIdentifier: String?
     public let appName: String
     public let title: String
     public let isMinimized: Bool
+    public let isAppHidden: Bool
+    public let spaceLocation: WindowSpaceLocation
 
     public init(
         id: WindowID,
+        windowNumber: UInt32? = nil,
         pid: Int32,
         bundleIdentifier: String?,
         appName: String,
         title: String,
-        isMinimized: Bool
+        isMinimized: Bool,
+        isAppHidden: Bool = false,
+        spaceLocation: WindowSpaceLocation = .currentDesktop
     ) {
         self.id = id
+        self.windowNumber = windowNumber
         self.pid = pid
         self.bundleIdentifier = bundleIdentifier
         self.appName = appName
         self.title = title
         self.isMinimized = isMinimized
+        self.isAppHidden = isAppHidden
+        self.spaceLocation = spaceLocation
     }
 
     public init(metadata: WindowMetadata) {
         self.id = metadata.id
+        self.windowNumber = metadata.windowNumber
         self.pid = metadata.pid
         self.bundleIdentifier = metadata.bundleIdentifier
         self.appName = metadata.appName
         self.title = metadata.title
         self.isMinimized = metadata.isMinimized
+        self.isAppHidden = metadata.isAppHidden
+        self.spaceLocation = metadata.spaceLocation
     }
 
     public var displayTitle: String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? appName : trimmed
+    }
+
+    public var spaceBadgeText: String? {
+        guard !isMinimized else { return nil }
+        return spaceLocation.badgeText
     }
 }

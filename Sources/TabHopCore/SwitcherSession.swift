@@ -12,6 +12,15 @@ public struct SwitcherSession: Sendable {
         case backward
     }
 
+    /// Specifies whether the caller knows the real currently focused window ID when starting a session.
+    /// - `.known(id)`: if `items[0].id == id` (and `items.count > 1`), selects the 2nd item;
+    ///   otherwise (e.g. desktop is focused, or the focused window isn't item 0) selects the 1st item.
+    /// - `.unchecked`: legacy default (selects 2nd item when `items.count > 1`).
+    public enum FocusedWindowContext: Equatable, Sendable {
+        case known(WindowID?)
+        case unchecked
+    }
+
     public enum EventResult: Equatable, Sendable {
         case noop
         case armQuickTapTimer
@@ -41,7 +50,8 @@ public struct SwitcherSession: Sendable {
     public mutating func begin(
         items: [WindowItem],
         direction: Direction = .forward,
-        quickTapEnabled: Bool = true
+        quickTapEnabled: Bool = true,
+        focusedContext: FocusedWindowContext = .unchecked
     ) -> EventResult {
         guard !items.isEmpty else {
             reset()
@@ -54,7 +64,12 @@ public struct SwitcherSession: Sendable {
         } else {
             switch direction {
             case .forward:
-                selectedIndex = 1
+                switch focusedContext {
+                case .unchecked:
+                    selectedIndex = 1
+                case .known(let focusedID):
+                    selectedIndex = (focusedID != nil && items[0].id == focusedID) ? 1 : 0
+                }
             case .backward:
                 selectedIndex = items.count - 1
             }
