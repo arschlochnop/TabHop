@@ -357,6 +357,52 @@ final class SwitcherSessionTests: XCTestCase {
         XCTAssertEqual(session.updateItems([]), .cancel)
         XCTAssertEqual(session.phase, .idle)
     }
+
+    func testVerticalGridNavigationAndMouseSelection() {
+        var session = SwitcherSession()
+        // 8 items laid out in 6 columns:
+        // Row 0: 0 1 2 3 4 5
+        // Row 1: 6 7
+        let items = sampleItems(8)
+        _ = session.begin(items: items, direction: .forward, quickTapEnabled: false, focusedContext: .known(items[0].id))
+        XCTAssertEqual(session.selectedIndex, 1)
+
+        // Down from col 1 row 0 -> index 7 (col 1 row 1)
+        XCTAssertEqual(session.stepVertical(.down, columns: 6), .selectionChanged)
+        XCTAssertEqual(session.selectedIndex, 7)
+
+        // Down from row 1 -> wraps to row 0 col 1 (index 1)
+        XCTAssertEqual(session.stepVertical(.down, columns: 6), .selectionChanged)
+        XCTAssertEqual(session.selectedIndex, 1)
+
+        // Select index 4 directly (mouse hover/click)
+        XCTAssertEqual(session.select(index: 4), .selectionChanged)
+        XCTAssertEqual(session.selectedIndex, 4)
+
+        // Down from row 0 col 4 (short last row) -> clamps to last item (index 7)
+        XCTAssertEqual(session.stepVertical(.down, columns: 6), .selectionChanged)
+        XCTAssertEqual(session.selectedIndex, 7)
+
+        // Up from row 1 col 1 -> row 0 col 1 (index 1)
+        XCTAssertEqual(session.stepVertical(.up, columns: 6), .selectionChanged)
+        XCTAssertEqual(session.selectedIndex, 1)
+
+        // Select index 4, then Up from row 0 -> wraps to last row clamped (index 7)
+        _ = session.select(index: 4)
+        XCTAssertEqual(session.stepVertical(.up, columns: 6), .selectionChanged)
+        XCTAssertEqual(session.selectedIndex, 7)
+
+        // Select index 0, then Up -> wraps to row 1 col 0 (index 6)
+        _ = session.select(index: 0)
+        XCTAssertEqual(session.stepVertical(.up, columns: 6), .selectionChanged)
+        XCTAssertEqual(session.selectedIndex, 6)
+
+        // Single-row grid: vertical step is no-op
+        _ = session.cancel()
+        _ = session.begin(items: sampleItems(3), quickTapEnabled: false, focusedContext: .known(WindowID(1)))
+        XCTAssertEqual(session.stepVertical(.down, columns: 6), .noop)
+        XCTAssertEqual(session.stepVertical(.up, columns: 6), .noop)
+    }
 }
 
 final class ShortcutSpecTests: XCTestCase {

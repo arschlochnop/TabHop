@@ -12,6 +12,11 @@ public struct SwitcherSession: Sendable {
         case backward
     }
 
+    public enum VerticalDirection: Equatable, Sendable {
+        case up
+        case down
+    }
+
     /// Specifies whether the caller knows the real currently focused window ID when starting a session.
     /// - `.known(id)`: if `items[0].id == id` (and `items.count > 1`), selects the 2nd item;
     ///   otherwise (e.g. desktop is focused, or the focused window isn't item 0) selects the 1st item.
@@ -101,6 +106,63 @@ public struct SwitcherSession: Sendable {
             phase = .visible
             return .showPanel
         }
+        return .selectionChanged
+    }
+
+    public mutating func stepVertical(_ direction: VerticalDirection, columns: Int) -> EventResult {
+        guard phase != .idle, !items.isEmpty else {
+            return .noop
+        }
+
+        let cols = max(1, columns)
+        let count = items.count
+        let totalRows = (count + cols - 1) / cols
+        guard totalRows > 1 else {
+            if phase == .pendingShow {
+                phase = .visible
+                return .showPanel
+            }
+            return .noop
+        }
+
+        let row = selectedIndex / cols
+        let col = selectedIndex % cols
+
+        let targetIndex: Int
+        switch direction {
+        case .down:
+            if row < totalRows - 1 {
+                targetIndex = min(selectedIndex + cols, count - 1)
+            } else {
+                targetIndex = min(col, count - 1)
+            }
+        case .up:
+            if row > 0 {
+                targetIndex = selectedIndex - cols
+            } else {
+                let lastRowStart = (totalRows - 1) * cols
+                targetIndex = min(lastRowStart + col, count - 1)
+            }
+        }
+
+        let changed = targetIndex != selectedIndex
+        selectedIndex = targetIndex
+
+        if phase == .pendingShow {
+            phase = .visible
+            return .showPanel
+        }
+        return changed ? .selectionChanged : .noop
+    }
+
+    public mutating func select(index: Int) -> EventResult {
+        guard phase != .idle, items.indices.contains(index) else {
+            return .noop
+        }
+        guard selectedIndex != index else {
+            return .noop
+        }
+        selectedIndex = index
         return .selectionChanged
     }
 

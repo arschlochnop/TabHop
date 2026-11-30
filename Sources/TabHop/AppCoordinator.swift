@@ -192,6 +192,13 @@ final class AppCoordinator {
         settingsController.viewModel.onUpdateExcludedBundleIDs = { [weak self] bundleIDs in
             self?.setExcludedBundleIDs(bundleIDs)
         }
+
+        switcherPanel.onHoverIndex = { [weak self] index in
+            self?.handleMouseHoverSelection(index: index)
+        }
+        switcherPanel.onClickIndex = { [weak self] index in
+            self?.handleMouseClickSelection(index: index)
+        }
     }
 
     private func applyFilterPreferences() {
@@ -248,6 +255,10 @@ final class AppCoordinator {
             handleStepOnly(direction: .forward)
         case .moveBackward:
             handleStepOnly(direction: .backward)
+        case .moveUp:
+            handleVerticalStep(.up)
+        case .moveDown:
+            handleVerticalStep(.down)
         case .cancel:
             cancelActiveSession()
         }
@@ -293,6 +304,34 @@ final class AppCoordinator {
         default:
             break
         }
+    }
+
+    private func handleVerticalStep(_ direction: SwitcherSession.VerticalDirection) {
+        guard session.isActive else { return }
+        let result = session.stepVertical(direction, columns: switcherPanel.currentColumnCount)
+        switch result {
+        case .showPanel:
+            cancelQuickTapTimer()
+            switcherPanel.show(items: session.items, selectedIndex: session.selectedIndex)
+        case .selectionChanged:
+            switcherPanel.update(items: session.items, selectedIndex: session.selectedIndex)
+        default:
+            break
+        }
+    }
+
+    private func handleMouseHoverSelection(index: Int) {
+        guard session.isActive else { return }
+        if session.select(index: index) == .selectionChanged {
+            switcherPanel.update(items: session.items, selectedIndex: session.selectedIndex)
+        }
+    }
+
+    private func handleMouseClickSelection(index: Int) {
+        guard session.isActive else { return }
+        _ = session.select(index: index)
+        hotkeyController.endSessionTracking()
+        handleModifiersReleased()
     }
 
     private func armQuickTapTimer() {

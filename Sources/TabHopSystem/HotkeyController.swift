@@ -14,6 +14,8 @@ public final class HotkeyController {
         case primaryBackward
         case moveForward
         case moveBackward
+        case moveUp
+        case moveDown
         case cancel
     }
 
@@ -26,6 +28,8 @@ public final class HotkeyController {
         case sessionRight = 11
         case sessionEscapeWithModifier = 12
         case sessionEscapeBare = 13
+        case sessionUp = 14
+        case sessionDown = 15
     }
 
     public var onAction: ((Action) -> Void)?
@@ -101,6 +105,8 @@ public final class HotkeyController {
         let sessionDefs: [(HotKeyID, UInt32, UInt32)] = [
             (.sessionLeft, UInt32(kVK_LeftArrow), primaryMods),
             (.sessionRight, UInt32(kVK_RightArrow), primaryMods),
+            (.sessionUp, UInt32(kVK_UpArrow), primaryMods),
+            (.sessionDown, UInt32(kVK_DownArrow), primaryMods),
             (.sessionEscapeWithModifier, UInt32(kVK_Escape), primaryMods),
             (.sessionEscapeBare, UInt32(kVK_Escape), 0),
         ]
@@ -256,6 +262,10 @@ public final class HotkeyController {
             onAction?(.moveBackward)
         case .sessionRight:
             onAction?(.moveForward)
+        case .sessionUp:
+            onAction?(.moveUp)
+        case .sessionDown:
+            onAction?(.moveDown)
         case .sessionEscapeWithModifier, .sessionEscapeBare:
             onAction?(.cancel)
         }

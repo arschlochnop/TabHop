@@ -11,6 +11,8 @@ final class SwitcherViewModel {
     var maxColumns: Int = 1
     var panelSize: CGSize = CGSize(width: 180, height: 136)
     var iconProvider: (pid_t) -> NSImage? = { _ in nil }
+    var onHoverIndex: ((Int) -> Void)?
+    var onClickIndex: ((Int) -> Void)?
 }
 
 private struct VisualEffectBackground: NSViewRepresentable {
@@ -132,6 +134,31 @@ enum SwitcherLayout {
         let clampedHeight = min(idealHeight, max(tileHeight + padding * 2, maxHeight))
         return CGSize(width: width, height: clampedHeight)
     }
+
+    static func tileIndex(
+        atScreenPoint screenPoint: NSPoint,
+        panelFrame: NSRect,
+        itemCount: Int,
+        columns: Int
+    ) -> Int? {
+        guard itemCount > 0, columns > 0, panelFrame.contains(screenPoint) else { return nil }
+        let localX = screenPoint.x - panelFrame.minX - padding
+        let localYFromTop = panelFrame.maxY - screenPoint.y - padding
+        guard localX >= 0, localYFromTop >= 0 else { return nil }
+
+        let stepX = tileWidth + spacing
+        let stepY = tileHeight + spacing
+        let col = Int(localX / stepX)
+        let row = Int(localYFromTop / stepY)
+        guard col >= 0, col < columns, row >= 0 else { return nil }
+
+        let offsetX = localX - CGFloat(col) * stepX
+        let offsetY = localYFromTop - CGFloat(row) * stepY
+        guard offsetX <= tileWidth, offsetY <= tileHeight else { return nil }
+
+        let index = row * columns + col
+        return index < itemCount ? index : nil
+    }
 }
 
 private struct SwitcherGridView: View {
@@ -151,6 +178,14 @@ private struct SwitcherGridView: View {
                         icon: viewModel.iconProvider(item.pid),
                         isSelected: index == viewModel.selectedIndex
                     )
+                    .onHover { isHovering in
+                        if isHovering {
+                            viewModel.onHoverIndex?(index)
+                        }
+                    }
+                    .onTapGesture {
+                        viewModel.onClickIndex?(index)
+                    }
                 }
             }
             .padding(SwitcherLayout.padding)
@@ -169,6 +204,17 @@ final class SwitcherPanelController {
     private let panel: NSPanel
     private let viewModel = SwitcherViewModel()
     private let hostingView: NSHostingView<SwitcherGridView>
+    private var initialMouseLocation: NSPoint = .zero
+    private var hasMouseMovedSinceShow = false
+    private var globalMouseMoveMonitor: Any?
+    private var localMouseMonitor: Any?
+
+    var onHoverIndex: ((Int) -> Void)?
+    var onClickIndex: ((Int) -> Void)?
+
+    var currentColumnCount: Int {
+        max(1, viewModel.maxColumns)
+    }
 
     init(iconProvider: @escaping (pid_t) -> NSImage?) {
         viewModel.iconProvider = iconProvider
@@ -184,6 +230,7 @@ final class SwitcherPanelController {
         p.level = .statusBar
         p.isFloatingPanel = true
         p.becomesKeyOnlyIfNeeded = true
+        p.acceptsMouseMovedEvents = true
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
@@ -192,6 +239,13 @@ final class SwitcherPanelController {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         p.contentView = hostingView
         self.panel = p
+
+        viewModel.onHoverIndex = { [weak self] index in
+            self?.handleHover(index: index)
+        }
+        viewModel.onClickIndex = { [weak self] index in
+            self?.onClickIndex?(index)
+        }
     }
 
     var isVisible: Bool {
@@ -199,9 +253,81 @@ final class SwitcherPanelController {
     }
 
     func show(items: [WindowItem], selectedIndex: Int) {
+        initialMouseLocation = NSEvent.mouseLocation
+        hasMouseMovedSinceShow = false
         let targetScreen = screenUnderMouse() ?? NSScreen.main ?? NSScreen.screens.first
         applyLayout(items: items, selectedIndex: selectedIndex, on: targetScreen)
         panel.orderFrontRegardless()
+        installMouseMonitors()
+    }
+
+    private func handleHover(index: Int) {
+        if !hasMouseMovedSinceShow {
+            let current = NSEvent.mouseLocation
+            let distance = hypot(current.x - initialMouseLocation.x, current.y - initialMouseLocation.y)
+            guard distance > 3.0 else { return }
+            hasMouseMovedSinceShow = true
+        }
+        onHoverIndex?(index)
+    }
+
+    private func handleMouseMovedAtScreenLocation(_ screenPoint: NSPoint) {
+        guard panel.isVisible else { return }
+        if !hasMouseMovedSinceShow {
+            let distance = hypot(screenPoint.x - initialMouseLocation.x, screenPoint.y - initialMouseLocation.y)
+            guard distance > 3.0 else { return }
+            hasMouseMovedSinceShow = true
+        }
+        if let index = SwitcherLayout.tileIndex(
+            atScreenPoint: screenPoint,
+            panelFrame: panel.frame,
+            itemCount: viewModel.items.count,
+            columns: viewModel.maxColumns
+        ) {
+            onHoverIndex?(index)
+        }
+    }
+
+    private func installMouseMonitors() {
+        removeMouseMonitors()
+
+        globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMouseMovedAtScreenLocation(NSEvent.mouseLocation)
+            }
+        }
+
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self] event in
+            guard let self, self.panel.isVisible else { return event }
+            let screenPoint = NSEvent.mouseLocation
+            if event.type == .mouseMoved {
+                self.handleMouseMovedAtScreenLocation(screenPoint)
+                return event
+            }
+            if event.type == .leftMouseDown,
+               let index = SwitcherLayout.tileIndex(
+                   atScreenPoint: screenPoint,
+                   panelFrame: self.panel.frame,
+                   itemCount: self.viewModel.items.count,
+                   columns: self.viewModel.maxColumns
+               )
+            {
+                self.onClickIndex?(index)
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeMouseMonitors() {
+        if let globalMouseMoveMonitor {
+            NSEvent.removeMonitor(globalMouseMoveMonitor)
+            self.globalMouseMoveMonitor = nil
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
+            self.localMouseMonitor = nil
+        }
     }
 
     func update(items: [WindowItem], selectedIndex: Int) {
@@ -217,6 +343,7 @@ final class SwitcherPanelController {
     }
 
     func hide() {
+        removeMouseMonitors()
         panel.orderOut(nil)
     }
 
