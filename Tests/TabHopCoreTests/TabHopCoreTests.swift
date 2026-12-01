@@ -500,50 +500,118 @@ final class MonitorReliabilityTests: XCTestCase {
         XCTAssertFalse(tracker.isFullModeActive)
     }
 
-    func testProvisionalTrackerExpiresGhostSurfacesButRetainsConfirmedWindows() {
-        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 4)
+    func testProvisionalTrackerExpiresGhostSurfacesWithCooldownAndRetainsConfirmedWindows() {
+        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 4, cooldownSeconds: 30.0)
         let ghostID = WindowID(9001)
         let confirmedID = WindowID(9002)
 
-        // Never-AX-confirmed ghost surface gets 4 provisional passes, then is dropped permanently.
-        for _ in 1...4 {
+        // Never-AX-confirmed ghost surface gets 4 responsive probe passes, then enters cooldown.
+        for i in 1...4 {
             XCTAssertEqual(
-                tracker.decideForUnresolved(windowID: ghostID, hasConfirmedPriorRecord: false),
+                tracker.decideForUnresolved(
+                    windowID: ghostID,
+                    hasConfirmedPriorRecord: false,
+                    didCompleteResponsiveProbe: true,
+                    now: Double(i)
+                ),
                 .emitProvisionalAndContinueProbe
             )
         }
         XCTAssertEqual(
-            tracker.decideForUnresolved(windowID: ghostID, hasConfirmedPriorRecord: false),
+            tracker.decideForUnresolved(
+                windowID: ghostID,
+                hasConfirmedPriorRecord: false,
+                didCompleteResponsiveProbe: true,
+                now: 5.0
+            ),
             .dropAsUnresolvable
         )
-        XCTAssertTrue(tracker.exhaustedUnresolvableIDs.contains(ghostID))
+        XCTAssertTrue(tracker.activeExhaustedIDs(at: 10.0).contains(ghostID))
 
-        // Subsequent reconcile passes must not resurrect the ghost surface.
+        // While inside cooldown window (5.0 ..< 35.0), reconcile skips the ghost surface.
         XCTAssertEqual(
-            tracker.decideForUnresolved(windowID: ghostID, hasConfirmedPriorRecord: false),
+            tracker.decideForUnresolved(
+                windowID: ghostID,
+                hasConfirmedPriorRecord: false,
+                didCompleteResponsiveProbe: true,
+                now: 20.0
+            ),
             .dropAsUnresolvable
+        )
+
+        // Once cooldown expires (>= 35.0), the window gets a fresh re-probe chance (never permanent).
+        XCTAssertFalse(tracker.activeExhaustedIDs(at: 35.0).contains(ghostID))
+        XCTAssertEqual(
+            tracker.decideForUnresolved(
+                windowID: ghostID,
+                hasConfirmedPriorRecord: false,
+                didCompleteResponsiveProbe: true,
+                now: 35.0
+            ),
+            .emitProvisionalAndContinueProbe
         )
 
         // A previously AX-confirmed window is retained across transient unresolved passes.
-        for _ in 1...6 {
+        for i in 1...6 {
             XCTAssertEqual(
-                tracker.decideForUnresolved(windowID: confirmedID, hasConfirmedPriorRecord: true),
+                tracker.decideForUnresolved(
+                    windowID: confirmedID,
+                    hasConfirmedPriorRecord: true,
+                    didCompleteResponsiveProbe: true,
+                    now: Double(40 + i)
+                ),
                 .retainConfirmedRecord
             )
         }
 
-        // If AX later confirms ghostID, it clears the unresolvable mark.
-        tracker.markResolved(ghostID)
-        XCTAssertFalse(tracker.exhaustedUnresolvableIDs.contains(ghostID))
+        // Clearing cooldowns (e.g. Space switch / wake) immediately gives cooled-down windows another chance.
+        let closedGhost = WindowID(9003)
+        for i in 1...5 {
+            _ = tracker.decideForUnresolved(
+                windowID: closedGhost,
+                hasConfirmedPriorRecord: false,
+                didCompleteResponsiveProbe: true,
+                now: Double(50 + i)
+            )
+        }
+        XCTAssertTrue(tracker.activeExhaustedIDs(at: 60.0).contains(closedGhost))
+        tracker.clearExhaustedCooldowns()
+        XCTAssertFalse(tracker.activeExhaustedIDs(at: 60.0).contains(closedGhost))
 
         // Pruning vanished windows cleans up closed IDs.
-        let closedGhost = WindowID(9003)
-        for _ in 1...5 {
-            _ = tracker.decideForUnresolved(windowID: closedGhost, hasConfirmedPriorRecord: false)
+        for i in 1...5 {
+            _ = tracker.decideForUnresolved(
+                windowID: closedGhost,
+                hasConfirmedPriorRecord: false,
+                didCompleteResponsiveProbe: true,
+                now: Double(70 + i)
+            )
         }
-        XCTAssertTrue(tracker.exhaustedUnresolvableIDs.contains(closedGhost))
+        XCTAssertTrue(tracker.activeExhaustedIDs(at: 80.0).contains(closedGhost))
         tracker.pruneVanished(keeping: [confirmedID])
-        XCTAssertFalse(tracker.exhaustedUnresolvableIDs.contains(closedGhost))
+        XCTAssertFalse(tracker.activeExhaustedIDs(at: 80.0).contains(closedGhost))
+    }
+
+    func testUnresponsiveAppProbePassesNeverBlacklistWindow() {
+        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 4, cooldownSeconds: 30.0)
+        let bootingWindowID = WindowID(9100)
+
+        // Simulate a frozen / slow-booting app across 10 consecutive unresponsive passes.
+        for i in 1...10 {
+            let decision = tracker.decideForUnresolved(
+                windowID: bootingWindowID,
+                hasConfirmedPriorRecord: false,
+                didCompleteResponsiveProbe: false,
+                now: Double(i)
+            )
+            XCTAssertEqual(decision, .emitProvisionalAndContinueProbe)
+            XCTAssertEqual(tracker.provisionalPassCounts[bootingWindowID] ?? 0, 0)
+            XCTAssertFalse(tracker.activeExhaustedIDs(at: Double(i)).contains(bootingWindowID))
+        }
+
+        // Once the app recovers and AX resolves the window, markResolved clears everything cleanly.
+        tracker.markResolved(bootingWindowID)
+        XCTAssertTrue(tracker.activeExhaustedIDs(at: 11.0).isEmpty)
     }
 
     func testReconcileCoalescerDropsDuplicateRequestsAndRunsAtMostOneFollowUp() {
