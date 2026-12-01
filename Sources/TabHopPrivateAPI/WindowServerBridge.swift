@@ -134,10 +134,31 @@ public struct WindowServerWindowRow: Sendable {
 public struct RemoteTokenScanResult: @unchecked Sendable {
     public let found: [CGWindowID: AXUIElement]
     public let nextElementID: UInt64
+    public let appUnresponsive: Bool
+    public let apiDisabled: Bool
+    public let scannedCount: Int
+    public let completedFullSpan: Bool
 
-    public init(found: [CGWindowID: AXUIElement], nextElementID: UInt64) {
+    /// True only when the target app responded normally (no `.cannotComplete`/`.apiDisabled`)
+    /// and the probe made substantial sweep progress without stalling.
+    public var didCompleteResponsiveProbe: Bool {
+        !appUnresponsive && !apiDisabled && (completedFullSpan || scannedCount >= 256)
+    }
+
+    public init(
+        found: [CGWindowID: AXUIElement],
+        nextElementID: UInt64,
+        appUnresponsive: Bool = false,
+        apiDisabled: Bool = false,
+        scannedCount: Int = 0,
+        completedFullSpan: Bool = false
+    ) {
         self.found = found
         self.nextElementID = nextElementID
+        self.appUnresponsive = appUnresponsive
+        self.apiDisabled = apiDisabled
+        self.scannedCount = scannedCount
+        self.completedFullSpan = completedFullSpan
     }
 }
 

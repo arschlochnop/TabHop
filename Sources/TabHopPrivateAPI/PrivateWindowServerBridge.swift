@@ -346,12 +346,17 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         let deadline = CFAbsoluteTimeGetCurrent() + max(0.02, timeBudgetSeconds)
         let maxSweepSpan: UInt64 = 16_384
         var cursor = startElementID
+        var scannedCount = 0
+        var hitUnresponsive = false
+        var hitAPIDisabled = false
+        var hitDeadline = false
 
         func scanRange(_ range: Range<UInt64>) -> Bool {
             for eid in range {
                 // Check deadline on EVERY iteration so a hung app cannot stretch one pass past budget.
                 if CFAbsoluteTimeGetCurrent() >= deadline {
                     cursor = eid
+                    hitDeadline = true
                     return false
                 }
                 var idField = eid
@@ -359,20 +364,33 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
                 guard let candidate = symbols.axCreateWithRemoteToken(tokenData)?.takeRetainedValue() else {
                     continue
                 }
+                AXUIElementSetMessagingTimeout(candidate, 0.08)
                 var wid: CGWindowID = 0
                 let widErr = symbols.axGetWindow(candidate, &wid)
-                if widErr == .cannotComplete || widErr == .apiDisabled {
+                if widErr == .cannotComplete {
                     cursor = eid
+                    hitUnresponsive = true
                     return false
                 }
+                if widErr == .apiDisabled {
+                    cursor = eid
+                    hitAPIDisabled = true
+                    return false
+                }
+                scannedCount += 1
                 guard widErr == .success, remaining.contains(wid) else {
                     continue
                 }
-                AXUIElementSetMessagingTimeout(candidate, 0.08)
                 var roleValue: CFTypeRef?
                 let roleErr = AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &roleValue)
-                if roleErr == .cannotComplete || roleErr == .apiDisabled {
+                if roleErr == .cannotComplete {
                     cursor = eid
+                    hitUnresponsive = true
+                    return false
+                }
+                if roleErr == .apiDisabled {
+                    cursor = eid
+                    hitAPIDisabled = true
                     return false
                 }
 
@@ -408,22 +426,46 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         // First scan from 0..<512 quickly if cursor > 512, because freshly created windows often occupy low IDs.
         if startElementID > 512 {
             if scanRange(0..<512) {
-                return RemoteTokenScanResult(found: found, nextElementID: startElementID)
+                return RemoteTokenScanResult(
+                    found: found,
+                    nextElementID: startElementID,
+                    appUnresponsive: false,
+                    apiDisabled: false,
+                    scannedCount: scannedCount,
+                    completedFullSpan: true
+                )
             }
         }
 
         let end = startElementID &+ maxSweepSpan
-        if !scanRange(startElementID..<end) && remaining.isEmpty {
-            return RemoteTokenScanResult(found: found, nextElementID: cursor)
+        if !hitUnresponsive && !hitAPIDisabled && !hitDeadline {
+            if !scanRange(startElementID..<end) && remaining.isEmpty {
+                return RemoteTokenScanResult(
+                    found: found,
+                    nextElementID: cursor,
+                    appUnresponsive: false,
+                    apiDisabled: false,
+                    scannedCount: scannedCount,
+                    completedFullSpan: true
+                )
+            }
         }
 
         // Wrap back to 0 if we started mid-stream and still have budget.
-        if !remaining.isEmpty && startElementID > 0 && CFAbsoluteTimeGetCurrent() < deadline {
+        if !remaining.isEmpty && startElementID > 0 && !hitUnresponsive && !hitAPIDisabled && !hitDeadline && CFAbsoluteTimeGetCurrent() < deadline {
             let wrapEnd = min(startElementID, maxSweepSpan)
             _ = scanRange(0..<wrapEnd)
         }
 
-        return RemoteTokenScanResult(found: found, nextElementID: cursor >= 65_536 ? 0 : cursor)
+        let completedFullSpan = !hitUnresponsive && !hitAPIDisabled && !hitDeadline
+        return RemoteTokenScanResult(
+            found: found,
+            nextElementID: cursor >= 65_536 ? 0 : cursor,
+            appUnresponsive: hitUnresponsive,
+            apiDisabled: hitAPIDisabled,
+            scannedCount: scannedCount,
+            completedFullSpan: completedFullSpan
+        )
     }
 
     private func resolveOwningAXWindow(
