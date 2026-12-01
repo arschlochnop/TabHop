@@ -428,3 +428,93 @@ final class ShortcutSpecTests: XCTestCase {
         XCTAssertEqual(decoded, original)
     }
 }
+
+final class MonitorReliabilityTests: XCTestCase {
+    func testHealthTrackerIgnoresTransientFailuresAndAutoRecovers() {
+        var tracker = FullModeHealthTracker(hasRequiredSymbols: true, failureThreshold: 3)
+        XCTAssertTrue(tracker.isFullModeActive)
+
+        // Two transient failures (e.g. sleep/wake or display hotplug) must NOT degrade full mode.
+        XCTAssertFalse(tracker.recordFailure())
+        XCTAssertTrue(tracker.isFullModeActive)
+        XCTAssertFalse(tracker.recordFailure())
+        XCTAssertTrue(tracker.isFullModeActive)
+
+        // A success resets consecutive failures.
+        XCTAssertFalse(tracker.recordSuccess())
+        XCTAssertEqual(tracker.consecutiveFailures, 0)
+        XCTAssertTrue(tracker.isFullModeActive)
+
+        // Three consecutive failures transition into degraded mode.
+        XCTAssertFalse(tracker.recordFailure())
+        XCTAssertFalse(tracker.recordFailure())
+        XCTAssertTrue(tracker.recordFailure())
+        XCTAssertFalse(tracker.isFullModeActive)
+        XCTAssertTrue(tracker.isDegraded)
+
+        // Further failures do not re-trigger the transition flag.
+        XCTAssertFalse(tracker.recordFailure())
+        XCTAssertFalse(tracker.isFullModeActive)
+
+        // A subsequent successful call automatically recovers full mode.
+        XCTAssertTrue(tracker.recordSuccess())
+        XCTAssertTrue(tracker.isFullModeActive)
+        XCTAssertFalse(tracker.isDegraded)
+    }
+
+    func testHealthTrackerWithoutSymbolsStaysUnavailable() {
+        var tracker = FullModeHealthTracker(hasRequiredSymbols: false, failureThreshold: 3)
+        XCTAssertFalse(tracker.isFullModeActive)
+        XCTAssertTrue(tracker.isDegraded)
+        XCTAssertFalse(tracker.recordSuccess())
+        XCTAssertFalse(tracker.isFullModeActive)
+    }
+
+    func testReconcileCoalescerDropsDuplicateRequestsAndRunsAtMostOneFollowUp() {
+        var coalescer = ReconcileCoalescer()
+        XCTAssertEqual(coalescer.state, .idle)
+
+        // First request starts immediately.
+        XCTAssertTrue(coalescer.requestStart())
+        XCTAssertEqual(coalescer.state, .running)
+
+        // Burst of overlapping requests while running are coalesced into one pending follow-up.
+        XCTAssertFalse(coalescer.requestStart())
+        XCTAssertFalse(coalescer.requestStart())
+        XCTAssertFalse(coalescer.requestStart())
+        XCTAssertEqual(coalescer.state, .runningWithPendingFollowUp)
+
+        // First pass completes -> triggers exactly one follow-up pass.
+        XCTAssertTrue(coalescer.completePass())
+        XCTAssertEqual(coalescer.state, .running)
+
+        // Follow-up pass completes with no new requests -> returns to idle.
+        XCTAssertFalse(coalescer.completePass())
+        XCTAssertEqual(coalescer.state, .idle)
+
+        // Next request starts fresh.
+        XCTAssertTrue(coalescer.requestStart())
+        XCTAssertFalse(coalescer.completePass())
+        XCTAssertEqual(coalescer.state, .idle)
+    }
+
+    func testRetainingPreviouslyTrackedRecordPreservesMRUAndTitle() {
+        var store = WindowListStore()
+        let w1 = makeWindow(id: 1, pid: 10, title: "Active Window")
+        let w2 = makeWindow(id: 2, pid: 20, title: "Other Space Doc", isOnCurrentSpace: false, spaceLocation: .otherDesktop(2))
+        let w3 = makeWindow(id: 3, pid: 30, title: "Third Window")
+        store.seedInitialWindows([w1, w2, w3], zOrderedIDs: [WindowID(1), WindowID(2), WindowID(3)])
+        store.promoteToFront(WindowID(2), isOwnerAppActive: true) // MRU: 2, 1, 3
+
+        // Simulate a reconcile pass where w2's AX handle wasn't re-probed in time,
+        // so the retained existing metadata (with updated space) is kept instead of dropped.
+        var retainedW2 = store.record(for: WindowID(2))!
+        retainedW2.spaceLocation = .otherDesktop(3)
+        store.reconcileAllWindows([w1, retainedW2, w3])
+
+        let ordered = store.orderedWindows()
+        XCTAssertEqual(ordered.map(\.id), [WindowID(2), WindowID(1), WindowID(3)])
+        XCTAssertEqual(ordered[0].title, "Other Space Doc")
+        XCTAssertEqual(ordered[0].spaceBadgeText, "桌面 3")
+    }
+}
