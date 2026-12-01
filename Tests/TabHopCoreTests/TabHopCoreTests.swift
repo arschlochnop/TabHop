@@ -435,29 +435,58 @@ final class MonitorReliabilityTests: XCTestCase {
         XCTAssertTrue(tracker.isFullModeActive)
 
         // Two transient failures (e.g. sleep/wake or display hotplug) must NOT degrade full mode.
-        XCTAssertFalse(tracker.recordFailure())
+        XCTAssertFalse(tracker.recordFailure(for: .managedSpaces))
         XCTAssertTrue(tracker.isFullModeActive)
-        XCTAssertFalse(tracker.recordFailure())
-        XCTAssertTrue(tracker.isFullModeActive)
-
-        // A success resets consecutive failures.
-        XCTAssertFalse(tracker.recordSuccess())
-        XCTAssertEqual(tracker.consecutiveFailures, 0)
+        XCTAssertFalse(tracker.recordFailure(for: .managedSpaces))
         XCTAssertTrue(tracker.isFullModeActive)
 
-        // Three consecutive failures transition into degraded mode.
-        XCTAssertFalse(tracker.recordFailure())
-        XCTAssertFalse(tracker.recordFailure())
-        XCTAssertTrue(tracker.recordFailure())
+        // A success on the same endpoint resets its failure streak.
+        XCTAssertFalse(tracker.recordSuccess(for: .managedSpaces))
+        XCTAssertEqual(tracker.consecutiveFailures(for: .managedSpaces), 0)
+        XCTAssertTrue(tracker.isFullModeActive)
+
+        // Three consecutive failures on one endpoint transition into degraded mode.
+        XCTAssertFalse(tracker.recordFailure(for: .allSpaceWindowRows))
+        XCTAssertFalse(tracker.recordFailure(for: .allSpaceWindowRows))
+        XCTAssertTrue(tracker.recordFailure(for: .allSpaceWindowRows))
         XCTAssertFalse(tracker.isFullModeActive)
         XCTAssertTrue(tracker.isDegraded)
 
         // Further failures do not re-trigger the transition flag.
-        XCTAssertFalse(tracker.recordFailure())
+        XCTAssertFalse(tracker.recordFailure(for: .allSpaceWindowRows))
         XCTAssertFalse(tracker.isFullModeActive)
 
-        // A subsequent successful call automatically recovers full mode.
-        XCTAssertTrue(tracker.recordSuccess())
+        // A subsequent successful call on the degraded endpoint recovers full mode.
+        XCTAssertTrue(tracker.recordSuccess(for: .allSpaceWindowRows))
+        XCTAssertTrue(tracker.isFullModeActive)
+        XCTAssertFalse(tracker.isDegraded)
+    }
+
+    func testHealthyManagedSpacesCannotMaskBrokenWindowRowsEndpoint() {
+        var tracker = FullModeHealthTracker(hasRequiredSymbols: true, failureThreshold: 5)
+        XCTAssertTrue(tracker.isFullModeActive)
+
+        // Simulate macOS upgrade breaking allSpaceWindowRows while managedSpaces keeps succeeding.
+        for round in 1...4 {
+            XCTAssertFalse(tracker.recordSuccess(for: .managedSpaces))
+            XCTAssertFalse(tracker.recordFailure(for: .allSpaceWindowRows))
+            XCTAssertEqual(tracker.consecutiveFailures(for: .allSpaceWindowRows), round)
+            XCTAssertTrue(tracker.isFullModeActive)
+        }
+
+        // 5th consecutive failure of allSpaceWindowRows must degrade full mode even though managedSpaces succeeded.
+        XCTAssertFalse(tracker.recordSuccess(for: .managedSpaces))
+        XCTAssertTrue(tracker.recordFailure(for: .allSpaceWindowRows))
+        XCTAssertFalse(tracker.isFullModeActive)
+        XCTAssertTrue(tracker.isDegraded)
+
+        // Subsequent managedSpaces successes must NOT falsely recover while allSpaceWindowRows is still failing.
+        XCTAssertFalse(tracker.recordSuccess(for: .managedSpaces))
+        XCTAssertFalse(tracker.isFullModeActive)
+        XCTAssertTrue(tracker.isDegraded)
+
+        // Recovery happens only once allSpaceWindowRows itself succeeds.
+        XCTAssertTrue(tracker.recordSuccess(for: .allSpaceWindowRows))
         XCTAssertTrue(tracker.isFullModeActive)
         XCTAssertFalse(tracker.isDegraded)
     }
@@ -466,8 +495,55 @@ final class MonitorReliabilityTests: XCTestCase {
         var tracker = FullModeHealthTracker(hasRequiredSymbols: false, failureThreshold: 3)
         XCTAssertFalse(tracker.isFullModeActive)
         XCTAssertTrue(tracker.isDegraded)
-        XCTAssertFalse(tracker.recordSuccess())
+        XCTAssertFalse(tracker.recordSuccess(for: .managedSpaces))
+        XCTAssertFalse(tracker.recordSuccess(for: .allSpaceWindowRows))
         XCTAssertFalse(tracker.isFullModeActive)
+    }
+
+    func testProvisionalTrackerExpiresGhostSurfacesButRetainsConfirmedWindows() {
+        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 4)
+        let ghostID = WindowID(9001)
+        let confirmedID = WindowID(9002)
+
+        // Never-AX-confirmed ghost surface gets 4 provisional passes, then is dropped permanently.
+        for _ in 1...4 {
+            XCTAssertEqual(
+                tracker.decideForUnresolved(windowID: ghostID, hasConfirmedPriorRecord: false),
+                .emitProvisionalAndContinueProbe
+            )
+        }
+        XCTAssertEqual(
+            tracker.decideForUnresolved(windowID: ghostID, hasConfirmedPriorRecord: false),
+            .dropAsUnresolvable
+        )
+        XCTAssertTrue(tracker.exhaustedUnresolvableIDs.contains(ghostID))
+
+        // Subsequent reconcile passes must not resurrect the ghost surface.
+        XCTAssertEqual(
+            tracker.decideForUnresolved(windowID: ghostID, hasConfirmedPriorRecord: false),
+            .dropAsUnresolvable
+        )
+
+        // A previously AX-confirmed window is retained across transient unresolved passes.
+        for _ in 1...6 {
+            XCTAssertEqual(
+                tracker.decideForUnresolved(windowID: confirmedID, hasConfirmedPriorRecord: true),
+                .retainConfirmedRecord
+            )
+        }
+
+        // If AX later confirms ghostID, it clears the unresolvable mark.
+        tracker.markResolved(ghostID)
+        XCTAssertFalse(tracker.exhaustedUnresolvableIDs.contains(ghostID))
+
+        // Pruning vanished windows cleans up closed IDs.
+        let closedGhost = WindowID(9003)
+        for _ in 1...5 {
+            _ = tracker.decideForUnresolved(windowID: closedGhost, hasConfirmedPriorRecord: false)
+        }
+        XCTAssertTrue(tracker.exhaustedUnresolvableIDs.contains(closedGhost))
+        tracker.pruneVanished(keeping: [confirmedID])
+        XCTAssertFalse(tracker.exhaustedUnresolvableIDs.contains(closedGhost))
     }
 
     func testReconcileCoalescerDropsDuplicateRequestsAndRunsAtMostOneFollowUp() {
