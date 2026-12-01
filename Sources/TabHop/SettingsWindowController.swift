@@ -25,12 +25,14 @@ final class SettingsViewModel {
 
     var includeMinimized = true
     var excludedApps: [ExcludedAppRow] = []
+    var isFullModeAvailable = true
 
     var onUpdateShortcut: ((ShortcutSpec) -> Bool)?
     var onSuspendHotkeys: ((Bool) -> Void)?
     var onToggleLaunchAtLogin: ((Bool) throws -> Void)?
     var onToggleIncludeMinimized: ((Bool) -> Void)?
     var onUpdateExcludedBundleIDs: (([String]) -> Void)?
+    var onQuit: (() -> Void)?
 
     private var keyMonitor: Any?
 
@@ -347,6 +349,21 @@ private struct SettingsView: View {
                     RoundedRectangle(cornerRadius: 8)
                         .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
                 )
+            }
+
+            Divider()
+
+            HStack {
+                if !viewModel.isFullModeAvailable {
+                    Text("当前系统上完整模式不可用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("退出 TabHop") {
+                    viewModel.onQuit?()
+                }
+                .buttonStyle(.bordered)
             }
         }
         .padding(20)

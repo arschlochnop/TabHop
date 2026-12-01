@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="TabHop"
-BUNDLE_ID="com.tabhop.app"
+BUNDLE_ID="io.tabhop.TabHop"
 VERSION="0.1.0"
 ARCH="universal"
 CONFIGURATION="release"

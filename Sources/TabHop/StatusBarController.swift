@@ -14,9 +14,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     var onMenuWillOpen: (() -> Void)?
 
     override init() {
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // Use standard squareLength and avoid setting a custom autosaveName:
+        // on macOS 26 ControlCenter, custom autosaveName entries can conflict with
+        // StatusKit layout state and park the icon off-screen.
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
-        statusItem.autosaveName = "TabHopStatusItem"
         statusItem.isVisible = true
         menu.delegate = self
         statusItem.menu = menu

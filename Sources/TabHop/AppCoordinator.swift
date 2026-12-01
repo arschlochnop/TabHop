@@ -36,6 +36,7 @@ final class AppCoordinator {
         let trusted = permissionMonitor.refreshNow()
         statusBarController.updatePermissionState(isTrusted: trusted)
         statusBarController.updateFullModeAvailability(isAvailable: windowMonitor.isFullModeAvailable)
+        settingsController.viewModel.isFullModeAvailable = windowMonitor.isFullModeAvailable
 
         if trusted {
             activateMonitoringAndHotkeys()
@@ -149,6 +150,7 @@ final class AppCoordinator {
         windowMonitor.onFullModeAvailabilityChanged = { [weak self] isAvailable in
             Task { @MainActor [weak self] in
                 self?.statusBarController.updateFullModeAvailability(isAvailable: isAvailable)
+                self?.settingsController.viewModel.isFullModeAvailable = isAvailable
             }
         }
 
@@ -199,6 +201,9 @@ final class AppCoordinator {
         }
         settingsController.viewModel.onUpdateExcludedBundleIDs = { [weak self] bundleIDs in
             self?.setExcludedBundleIDs(bundleIDs)
+        }
+        settingsController.viewModel.onQuit = {
+            NSApp.terminate(nil)
         }
 
         switcherPanel.onHoverIndex = { [weak self] index in
