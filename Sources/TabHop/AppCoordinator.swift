@@ -67,6 +67,14 @@ final class AppCoordinator {
         switcherPanel.hide()
     }
 
+    func handleAppReopen() {
+        if permissionMonitor.refreshNow() {
+            openSettingsWindow()
+        } else {
+            showOnboarding()
+        }
+    }
+
     // MARK: - Preferences API (used by Settings UI)
 
     func currentPreferences() -> AppPreferences {

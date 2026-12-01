@@ -2,14 +2,23 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let coordinator = AppCoordinator()
+    private var coordinator: AppCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        coordinator.start()
+        // Defer AppCoordinator (and NSStatusItem) creation until after NSApp finishes launching
+        // so macOS 26 ControlCenter/MenuBar properly places the status item in the menu bar.
+        let coord = AppCoordinator()
+        coordinator = coord
+        coord.start()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        coordinator?.handleAppReopen()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        coordinator.stop()
+        coordinator?.stop()
     }
 }
 

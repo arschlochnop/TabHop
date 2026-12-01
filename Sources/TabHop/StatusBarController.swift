@@ -14,8 +14,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     var onMenuWillOpen: (() -> Void)?
 
     override init() {
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
+        statusItem.autosaveName = "TabHopStatusItem"
+        statusItem.isVisible = true
         menu.delegate = self
         statusItem.menu = menu
         updatePermissionState(isTrusted: true)
