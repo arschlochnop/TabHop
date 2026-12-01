@@ -140,9 +140,9 @@ public struct RemoteTokenScanResult: @unchecked Sendable {
     public let completedFullSpan: Bool
 
     /// True only when the target app responded normally (no `.cannotComplete`/`.apiDisabled`)
-    /// and the probe made substantial sweep progress without stalling.
-    public var didCompleteResponsiveProbe: Bool {
-        !appUnresponsive && !apiDisabled && (completedFullSpan || scannedCount >= 256)
+    /// and completed the full probe span without being cut short by the time budget.
+    public var didCompleteCleanSweep: Bool {
+        !appUnresponsive && !apiDisabled && completedFullSpan
     }
 
     public init(

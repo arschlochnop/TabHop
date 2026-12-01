@@ -344,7 +344,10 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         found.reserveCapacity(missingWindowIDs.count)
 
         let deadline = CFAbsoluteTimeGetCurrent() + max(0.02, timeBudgetSeconds)
-        let maxSweepSpan: UInt64 = 16_384
+        // 3,072 IDs per span takes ~0.18s on a responsive app (cleanly within the 0.25s budget),
+        // so genuinely responsive non-AX surfaces finish cleanly without hitting deadline, while
+        // busy/slow apps that hit deadline mid-span keep advancing their cursor without cooldown.
+        let maxSweepSpan: UInt64 = 3_072
         var cursor = startElementID
         var scannedCount = 0
         var hitUnresponsive = false

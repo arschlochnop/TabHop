@@ -65,15 +65,17 @@ public struct FullModeHealthTracker: Equatable, Sendable {
 
 /// Decides how to handle a WindowServer row whose AX handle was not resolved in the current pass.
 /// - Previously AX-confirmed windows are always retained across transient probe misses.
-/// - Unresponsive / timed-out probe rounds NEVER count toward expiration, preventing frozen or
-///   slow-booting apps from having their real other-Space windows blacklisted.
-/// - Only genuinely responsive probe sweeps that still find no AX handle count toward expiration,
-///   and expiration uses a bounded cooldown (also cleared on Space change / wake) rather than
-///   permanent blacklisting.
+/// - Unresponsive or time-truncated probe rounds NEVER count toward cooldown, preventing frozen,
+///   slow-booting, or high-element-ID apps from having real other-Space windows hidden.
+/// - Only full, clean responsive sweeps that find no AX handle count toward cooldown.
+/// - Once a window fails probing and enters cooldown, it is remembered in `previouslyFailedIDs`:
+///   when cooldown expires or Space changes, it is silently re-probed in the background
+///   (`.suppressDisplayAndContinueProbe`) without flashing back as a ghost entry in the switcher.
 public struct ProvisionalWindowTracker: Equatable, Sendable {
     public enum UnresolvedAction: Equatable, Sendable {
         case retainConfirmedRecord
         case emitProvisionalAndContinueProbe
+        case suppressDisplayAndContinueProbe
         case dropAsUnresolvable
     }
 
@@ -81,6 +83,7 @@ public struct ProvisionalWindowTracker: Equatable, Sendable {
     public let cooldownSeconds: TimeInterval
     public private(set) var provisionalPassCounts: [WindowID: Int] = [:]
     public private(set) var exhaustedUnresolvableUntil: [WindowID: TimeInterval] = [:]
+    public private(set) var previouslyFailedIDs: Set<WindowID> = []
 
     public init(maxUnresolvedPasses: Int = 4, cooldownSeconds: TimeInterval = 30.0) {
         self.maxUnresolvedPasses = max(1, maxUnresolvedPasses)
@@ -96,30 +99,34 @@ public struct ProvisionalWindowTracker: Equatable, Sendable {
         return active
     }
 
-    /// Marks `windowID` as AX-confirmed, clearing any provisional/cooldown state.
+    /// Marks `windowID` as AX-confirmed, clearing all provisional/failure/cooldown state.
     public mutating func markResolved(_ windowID: WindowID) {
         provisionalPassCounts.removeValue(forKey: windowID)
         exhaustedUnresolvableUntil.removeValue(forKey: windowID)
+        previouslyFailedIDs.remove(windowID)
     }
 
-    /// Clears all temporary unresolvable cooldowns (e.g. on Space change or wake from sleep)
-    /// so windows get a fresh probe opportunity.
+    /// Clears temporary cooldown timers (e.g. on Space change or wake from sleep) so cooled-down
+    /// windows get a fresh background re-probe opportunity, while keeping `previouslyFailedIDs`
+    /// intact so non-AX ghost surfaces never flash back into the visible switcher list.
     public mutating func clearExhaustedCooldowns() {
         exhaustedUnresolvableUntil.removeAll()
         provisionalPassCounts.removeAll()
     }
 
     /// Determines whether an unresolved WindowServer entry should keep its confirmed record,
-    /// remain temporarily provisional for continuation probing, or be dropped during cooldown.
+    /// show temporarily as provisional (first-seen only), re-probe silently without displaying
+    /// (previously failed), or stay dropped during cooldown.
     public mutating func decideForUnresolved(
         windowID: WindowID,
         hasConfirmedPriorRecord: Bool,
-        didCompleteResponsiveProbe: Bool,
+        didCompleteCleanSweep: Bool,
         now: TimeInterval
     ) -> UnresolvedAction {
         if hasConfirmedPriorRecord {
             provisionalPassCounts.removeValue(forKey: windowID)
             exhaustedUnresolvableUntil.removeValue(forKey: windowID)
+            previouslyFailedIDs.remove(windowID)
             return .retainConfirmedRecord
         }
 
@@ -127,32 +134,37 @@ public struct ProvisionalWindowTracker: Equatable, Sendable {
             if now < expiry {
                 return .dropAsUnresolvable
             }
-            // Cooldown expired: give the window a fresh chance to probe.
+            // Cooldown expired: allow silent background re-probing (previouslyFailedIDs stays set).
             exhaustedUnresolvableUntil.removeValue(forKey: windowID)
             provisionalPassCounts.removeValue(forKey: windowID)
         }
 
-        // Never count rounds where the app was unresponsive/frozen or timed out without
-        // completing a responsive scan pass — otherwise booting/busy apps lose real windows.
-        guard didCompleteResponsiveProbe else {
-            return .emitProvisionalAndContinueProbe
+        let hasFailedBefore = previouslyFailedIDs.contains(windowID)
+
+        // Never count rounds where the app was unresponsive or hit the time budget mid-sweep.
+        guard didCompleteCleanSweep else {
+            return hasFailedBefore ? .suppressDisplayAndContinueProbe : .emitProvisionalAndContinueProbe
         }
 
         let nextPass = (provisionalPassCounts[windowID] ?? 0) + 1
-        if nextPass > maxUnresolvedPasses {
+        // Previously-failed entries only need 1 silent re-probe pass before returning to cooldown.
+        let allowedPasses = hasFailedBefore ? 1 : maxUnresolvedPasses
+        if nextPass > allowedPasses {
             provisionalPassCounts.removeValue(forKey: windowID)
             exhaustedUnresolvableUntil[windowID] = now + cooldownSeconds
+            previouslyFailedIDs.insert(windowID)
             return .dropAsUnresolvable
         }
 
         provisionalPassCounts[windowID] = nextPass
-        return .emitProvisionalAndContinueProbe
+        return hasFailedBefore ? .suppressDisplayAndContinueProbe : .emitProvisionalAndContinueProbe
     }
 
     /// Removes tracking entries for windows that no longer exist in WindowServer.
     public mutating func pruneVanished(keeping liveWindowIDs: Set<WindowID>) {
         provisionalPassCounts = provisionalPassCounts.filter { liveWindowIDs.contains($0.key) }
         exhaustedUnresolvableUntil = exhaustedUnresolvableUntil.filter { liveWindowIDs.contains($0.key) }
+        previouslyFailedIDs = previouslyFailedIDs.intersection(liveWindowIDs)
     }
 
     /// Removes tracking entries for a specific set of window IDs (e.g. terminated app).
@@ -160,12 +172,14 @@ public struct ProvisionalWindowTracker: Equatable, Sendable {
         for id in windowIDs {
             provisionalPassCounts.removeValue(forKey: id)
             exhaustedUnresolvableUntil.removeValue(forKey: id)
+            previouslyFailedIDs.remove(id)
         }
     }
 
     public mutating func reset() {
         provisionalPassCounts.removeAll()
         exhaustedUnresolvableUntil.removeAll()
+        previouslyFailedIDs.removeAll()
     }
 }
 

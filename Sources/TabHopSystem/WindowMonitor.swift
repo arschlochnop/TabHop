@@ -69,7 +69,7 @@ public final class WindowMonitor: @unchecked Sendable {
         let nextCursor: UInt64?
         let apiDisabled: Bool
         let appUnresponsive: Bool
-        let didCompleteResponsiveProbe: Bool
+        let didCompleteCleanSweep: Bool
     }
 
     private struct BatchCollectorState: @unchecked Sendable {
@@ -802,7 +802,8 @@ public final class WindowMonitor: @unchecked Sendable {
             return currentlyLiveWids.contains(CGWindowID(rawWid))
         }
         let incomingIDs = Set(finalWindows.map(\.id))
-        let continuationIDs = rawContinuationIDs.intersection(incomingIDs)
+        let liveWindowIDSet = Set(currentlyLiveWids.map { WindowID(UInt64($0)) })
+        let continuationIDs = rawContinuationIDs.intersection(liveWindowIDSet)
 
         for (oldID, handle) in registry.handles(forPID: res.pid) where !incomingIDs.contains(oldID) {
             unsubscribeWindowNotifications(pid: res.pid, windowID: oldID, element: handle.element)
@@ -867,7 +868,7 @@ public final class WindowMonitor: @unchecked Sendable {
             let decision = provisionalTracker.decideForUnresolved(
                 windowID: candidate.windowID,
                 hasConfirmedPriorRecord: hasConfirmedPrior,
-                didCompleteResponsiveProbe: result.didCompleteResponsiveProbe,
+                didCompleteCleanSweep: result.didCompleteCleanSweep,
                 now: now
             )
 
@@ -913,9 +914,15 @@ public final class WindowMonitor: @unchecked Sendable {
                     continuationIDs.insert(candidate.windowID)
                 }
 
+            case .suppressDisplayAndContinueProbe:
+                // Previously failed probing: keep re-probing silently in the background without
+                // flashing a ghost entry into the visible switcher list.
+                if candidate.hasWSRow {
+                    continuationIDs.insert(candidate.windowID)
+                }
+
             case .dropAsUnresolvable:
-                // Exhausted responsive probe rounds without an AX handle: purge during cooldown
-                // instead of leaving a ghost entry.
+                // Exhausted clean probe rounds without an AX handle: stay hidden during cooldown.
                 break
             }
         }
@@ -993,7 +1000,7 @@ public final class WindowMonitor: @unchecked Sendable {
             !exhaustedUnresolvableIDs.contains(WindowID(UInt64(wid)))
         }
         var nextCursor: UInt64?
-        var didCompleteResponsiveProbe = !apiDisabled && !appUnresponsive
+        var didCompleteCleanSweep = !apiDisabled && !appUnresponsive
         if !missingWids.isEmpty && !apiDisabled && !appUnresponsive {
             let scan = bridge.resolveMissingAXElements(
                 pid: app.pid,
@@ -1004,7 +1011,7 @@ public final class WindowMonitor: @unchecked Sendable {
             nextCursor = scan.nextElementID
             if scan.apiDisabled { apiDisabled = true }
             if scan.appUnresponsive { appUnresponsive = true }
-            didCompleteResponsiveProbe = scan.didCompleteResponsiveProbe
+            didCompleteCleanSweep = scan.didCompleteCleanSweep
             for (wid, el) in scan.found {
                 elementByWid[wid] = el
             }
@@ -1116,7 +1123,7 @@ public final class WindowMonitor: @unchecked Sendable {
             nextCursor: nextCursor,
             apiDisabled: apiDisabled,
             appUnresponsive: appUnresponsive,
-            didCompleteResponsiveProbe: didCompleteResponsiveProbe
+            didCompleteCleanSweep: didCompleteCleanSweep
         )
     }
 
