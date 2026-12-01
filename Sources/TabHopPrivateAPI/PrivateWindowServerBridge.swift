@@ -54,13 +54,20 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         let postEventRecordTo: PostEventRecordToFn
     }
 
+    private struct HealthState: Sendable {
+        var consecutiveFailures: Int = 0
+        var isDegraded: Bool
+    }
+
+    private static let consecutiveFailureThreshold = 5
+
     private let symbols: Symbols?
     private let connectionID: UInt32
-    private let degradedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
-    private let onDegraded: (@Sendable () -> Void)?
+    private let healthLock: OSAllocatedUnfairLock<HealthState>
+    private let onAvailabilityChanged: (@Sendable (Bool) -> Void)?
 
-    public init(onDegraded: (@Sendable () -> Void)? = nil) {
-        self.onDegraded = onDegraded
+    public init(onAvailabilityChanged: (@Sendable (Bool) -> Void)? = nil) {
+        self.onAvailabilityChanged = onAvailabilityChanged
 
         let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
         let appServices = dlopen(
@@ -123,36 +130,64 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
                     postEventRecordTo: postEvent
                 )
                 self.connectionID = cid
+                self.healthLock = OSAllocatedUnfairLock(initialState: HealthState(isDegraded: false))
                 return
             }
         }
 
         self.symbols = nil
         self.connectionID = 0
-        self.degradedLock.withLock { $0 = true }
+        self.healthLock = OSAllocatedUnfairLock(initialState: HealthState(isDegraded: true))
+    }
+
+    public var hasRequiredSymbols: Bool {
+        symbols != nil
     }
 
     public var isFullModeAvailable: Bool {
-        symbols != nil && !degradedLock.withLock { $0 }
+        symbols != nil && !healthLock.withLock { $0.isDegraded }
     }
 
-    private func markDegraded() {
-        let becameDegraded = degradedLock.withLock { degraded -> Bool in
-            if degraded { return false }
-            degraded = true
-            return true
+    private func recordSuccess() {
+        guard symbols != nil else { return }
+        let recovered = healthLock.withLock { state -> Bool in
+            state.consecutiveFailures = 0
+            if state.isDegraded {
+                state.isDegraded = false
+                return true
+            }
+            return false
         }
-        if becameDegraded {
-            onDegraded?()
+        if recovered {
+            onAvailabilityChanged?(true)
+        }
+    }
+
+    private func recordFailure() {
+        guard symbols != nil else { return }
+        let degradedNow = healthLock.withLock { state -> Bool in
+            state.consecutiveFailures += 1
+            if !state.isDegraded && state.consecutiveFailures >= Self.consecutiveFailureThreshold {
+                state.isDegraded = true
+                return true
+            }
+            return false
+        }
+        if degradedNow {
+            onAvailabilityChanged?(false)
         }
     }
 
     public func managedSpaces() -> ManagedSpacesSnapshot? {
-        guard let symbols, isFullModeAvailable else { return nil }
-        guard let rawDisplays = symbols.copyManagedDisplaySpaces(connectionID)?.takeRetainedValue() as? [[String: Any]] else {
-            markDegraded()
+        guard let symbols else { return nil }
+        guard let rawDisplays = symbols.copyManagedDisplaySpaces(connectionID)?.takeRetainedValue() as? [[String: Any]],
+              !rawDisplays.isEmpty
+        else {
+            recordFailure()
             return nil
         }
+
+        recordSuccess()
 
         var spacesByID: [UInt64: ManagedSpaceInfo] = [:]
         var allSpaceIDs: [UInt64] = []
@@ -200,7 +235,7 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
     }
 
     public func allSpaceWindowRows(spaces: ManagedSpacesSnapshot) -> [WindowServerWindowRow]? {
-        guard let symbols, isFullModeAvailable else { return nil }
+        guard let symbols else { return nil }
         guard !spaces.allSpaceIDs.isEmpty else { return [] }
 
         var setTags: UInt64 = 0
@@ -214,7 +249,7 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
             &setTags,
             &clearTags
         )?.takeRetainedValue() as? [NSNumber] else {
-            markDegraded()
+            recordFailure()
             return nil
         }
 
@@ -229,15 +264,20 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
                 orderedWids.append(wid)
             }
         }
-        guard !orderedWids.isEmpty else { return [] }
+        guard !orderedWids.isEmpty else {
+            recordSuccess()
+            return []
+        }
 
         let cfWids = orderedWids.map { NSNumber(value: $0) } as CFArray
         guard let queryResult = symbols.windowQueryWindows(connectionID, cfWids, 0)?.takeRetainedValue(),
               let iterator = symbols.windowQueryResultCopyWindows(queryResult)?.takeRetainedValue()
         else {
-            markDegraded()
+            recordFailure()
             return nil
         }
+
+        recordSuccess()
 
         var rows: [WindowServerWindowRow] = []
         rows.reserveCapacity(orderedWids.count)
@@ -319,7 +359,8 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
 
         func scanRange(_ range: Range<UInt64>) -> Bool {
             for eid in range {
-                if (eid & 0x3F) == 0 && CFAbsoluteTimeGetCurrent() >= deadline {
+                // Check deadline on EVERY iteration so a hung app cannot stretch one pass past budget.
+                if CFAbsoluteTimeGetCurrent() >= deadline {
                     cursor = eid
                     return false
                 }
@@ -329,14 +370,22 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
                     continue
                 }
                 var wid: CGWindowID = 0
-                guard symbols.axGetWindow(candidate, &wid) == .success, remaining.contains(wid) else {
+                let widErr = symbols.axGetWindow(candidate, &wid)
+                if widErr == .cannotComplete || widErr == .apiDisabled {
+                    cursor = eid
+                    return false
+                }
+                guard widErr == .success, remaining.contains(wid) else {
                     continue
                 }
-                AXUIElementSetMessagingTimeout(candidate, 0.1)
+                AXUIElementSetMessagingTimeout(candidate, 0.08)
                 var roleValue: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &roleValue) == .success,
-                      (roleValue as? String) == kAXWindowRole
-                else {
+                let roleErr = AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &roleValue)
+                if roleErr == .cannotComplete || roleErr == .apiDisabled {
+                    cursor = eid
+                    return false
+                }
+                guard roleErr == .success, (roleValue as? String) == kAXWindowRole else {
                     continue
                 }
                 found[wid] = candidate

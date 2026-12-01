@@ -52,9 +52,15 @@ public final class WindowMonitor: @unchecked Sendable {
         let pid: pid_t
         let windows: [WindowMetadata]
         let resolvedElements: [(WindowID, AXUIElement)]
+        let unresolvedWindowIDs: Set<CGWindowID>
         let focusedID: WindowID?
         let nextCursor: UInt64?
         let apiDisabled: Bool
+    }
+
+    private struct ProbeContinuationState {
+        var roundsUsed: Int = 0
+        var workItem: DispatchWorkItem?
     }
 
     public let registry = AXElementRegistry()
@@ -68,19 +74,24 @@ public final class WindowMonitor: @unchecked Sendable {
     )
     private let observerThread = AXObserverRunLoopThread()
     private let snapshotLock = OSAllocatedUnfairLock(initialState: SnapshotState())
+    private let reconcileCoalescerLock = OSAllocatedUnfairLock(initialState: ReconcileCoalescer())
 
     private var store: WindowListStore
     private var appObservers: [pid_t: AppObserverEntry] = [:]
     private var observerRetries: [pid_t: RetryState] = [:]
     private var remoteTokenCursors: [pid_t: UInt64] = [:]
+    private var probeContinuations: [pid_t: ProbeContinuationState] = [:]
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var screenObserver: NSObjectProtocol?
     private var isRunning = false
-    private var isReconcilingOnOpen = false
     private let selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
 
     public var onWindowsChanged: (@Sendable ([WindowItem]) -> Void)?
     public var onAccessibilityDisabled: (@Sendable () -> Void)?
     public var onFullModeAvailabilityChanged: (@Sendable (Bool) -> Void)?
+
+    private static let maxProbeContinuationRounds = 4
+    private static let probeContinuationDelay: TimeInterval = 0.35
 
     private static let appNotifications: [String] = [
         kAXFocusedWindowChangedNotification,
@@ -111,12 +122,12 @@ public final class WindowMonitor: @unchecked Sendable {
             config.includeOtherSpaces = bridge.isFullModeAvailable
             self.store = WindowListStore(filterConfig: config)
         } else {
-            final class DegradeRelay: @unchecked Sendable {
+            final class AvailabilityRelay: @unchecked Sendable {
                 weak var monitor: WindowMonitor?
             }
-            let relay = DegradeRelay()
-            let privateBridge = PrivateWindowServerBridge {
-                relay.monitor?.handleBridgeDegraded()
+            let relay = AvailabilityRelay()
+            let privateBridge = PrivateWindowServerBridge { isAvailable in
+                relay.monitor?.handleBridgeAvailabilityChanged(isAvailable)
             }
             self.bridge = privateBridge
             config.includeHiddenApps = privateBridge.isFullModeAvailable
@@ -126,12 +137,12 @@ public final class WindowMonitor: @unchecked Sendable {
         }
     }
 
-    private func handleBridgeDegraded() {
+    private func handleBridgeAvailabilityChanged(_ isAvailable: Bool) {
         workQueue.async { [weak self] in
             guard let self else { return }
-            self.store.filterConfig.includeHiddenApps = false
-            self.store.filterConfig.includeOtherSpaces = false
-            self.onFullModeAvailabilityChanged?(false)
+            self.store.filterConfig.includeHiddenApps = isAvailable
+            self.store.filterConfig.includeOtherSpaces = isAvailable
+            self.onFullModeAvailabilityChanged?(isAvailable)
             self.publishSnapshot()
         }
     }
@@ -184,16 +195,41 @@ public final class WindowMonitor: @unchecked Sendable {
     }
 
     /// Triggered asynchronously whenever the switcher panel opens (Layer 3 freshness).
-    /// Never blocks the main thread; reconciles against the system window list and refreshes the panel if anything changed.
+    /// Coalesced outside `workQueue` so rapid ⌥Tab presses never queue redundant reconciles.
     @MainActor
     public func reconcileOnPanelOpen() {
+        requestCoalescedReconcile(isInitialSeed: false)
+    }
+
+    @MainActor
+    private func requestCoalescedReconcile(isInitialSeed: Bool) {
         guard isRunning else { return }
+        let shouldStart = reconcileCoalescerLock.withLock { $0.requestStart() }
+        guard shouldStart else { return }
+
         let apps = captureRunningRegularApps()
         workQueue.async { [weak self] in
-            guard let self, self.isRunning, !self.isReconcilingOnOpen else { return }
-            self.isReconcilingOnOpen = true
-            defer { self.isReconcilingOnOpen = false }
-            self.performReconcile(apps: apps, isInitialSeed: false)
+            self?.runCoalescedReconcileLoop(initialApps: apps, isInitialSeed: isInitialSeed)
+        }
+    }
+
+    private func runCoalescedReconcileLoop(initialApps: [AppSnapshot], isInitialSeed: Bool) {
+        if isRunning {
+            performReconcile(apps: initialApps, isInitialSeed: isInitialSeed)
+        }
+
+        let needsFollowUp = reconcileCoalescerLock.withLock { $0.completePass() }
+        if needsFollowUp && isRunning {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isRunning else {
+                    self?.reconcileCoalescerLock.withLock { $0.reset() }
+                    return
+                }
+                let nextApps = self.captureRunningRegularApps()
+                self.workQueue.async { [weak self] in
+                    self?.runCoalescedReconcileLoop(initialApps: nextApps, isInitialSeed: false)
+                }
+            }
         }
     }
 
@@ -201,6 +237,7 @@ public final class WindowMonitor: @unchecked Sendable {
     public func start() {
         guard !isRunning else { return }
         isRunning = true
+        reconcileCoalescerLock.withLock { $0.reset() }
 
         AXUtilities.setSystemWideTimeout(seconds: AXUtilities.defaultTimeout)
         observerThread.start()
@@ -209,15 +246,13 @@ public final class WindowMonitor: @unchecked Sendable {
         let fullMode = bridge.isFullModeAvailable
         onFullModeAvailabilityChanged?(fullMode)
 
-        let appsSnapshot = captureRunningRegularApps()
-        workQueue.async { [weak self] in
-            self?.performReconcile(apps: appsSnapshot, isInitialSeed: true)
-        }
+        requestCoalescedReconcile(isInitialSeed: true)
     }
 
     public func stop() {
         guard isRunning else { return }
         isRunning = false
+        reconcileCoalescerLock.withLock { $0.reset() }
 
         let observersToRemove = workspaceObservers
         workspaceObservers.removeAll()
@@ -227,12 +262,20 @@ public final class WindowMonitor: @unchecked Sendable {
                 center.removeObserver(token)
             }
         }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
 
         workQueue.sync {
             for (_, retry) in observerRetries {
                 retry.workItem?.cancel()
             }
             observerRetries.removeAll()
+            for (_, probe) in probeContinuations {
+                probe.workItem?.cancel()
+            }
+            probeContinuations.removeAll()
             remoteTokenCursors.removeAll()
             removeAllAppObservers()
             registry.removeAll()
@@ -388,25 +431,41 @@ public final class WindowMonitor: @unchecked Sendable {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            let apps = MainActor.assumeIsolated {
-                self.captureRunningRegularApps()
-            }
-            self.workQueue.async { [weak self] in
-                self?.performReconcile(apps: apps, isInitialSeed: false)
+            MainActor.assumeIsolated {
+                self?.requestCoalescedReconcile(isInitialSeed: false)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                guard let self, self.isRunning else { return }
-                let settledApps = MainActor.assumeIsolated {
-                    self.captureRunningRegularApps()
-                }
-                self.workQueue.async { [weak self] in
-                    self?.performReconcile(apps: settledApps, isInitialSeed: false)
+                MainActor.assumeIsolated {
+                    self?.requestCoalescedReconcile(isInitialSeed: false)
                 }
             }
         }
 
-        workspaceObservers = [activateToken, launchToken, terminateToken, hideToken, unhideToken, spaceToken]
+        let wakeToken = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.requestCoalescedReconcile(isInitialSeed: false)
+                }
+            }
+        }
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.requestCoalescedReconcile(isInitialSeed: false)
+                }
+            }
+        }
+
+        workspaceObservers = [activateToken, launchToken, terminateToken, hideToken, unhideToken, spaceToken, wakeToken]
     }
 
     @MainActor
@@ -429,12 +488,23 @@ public final class WindowMonitor: @unchecked Sendable {
     // MARK: - Reconciliation (Full Mode with Private Bridge vs Public Fallback)
 
     private func performReconcile(apps: [AppSnapshot], isInitialSeed: Bool) {
-        if bridge.isFullModeAvailable,
-           let spaces = bridge.managedSpaces(),
-           let wsRows = bridge.allSpaceWindowRows(spaces: spaces)
-        {
-            performFullModeReconcile(apps: apps, spaces: spaces, wsRows: wsRows, isInitialSeed: isInitialSeed)
-            return
+        if bridge.hasRequiredSymbols {
+            if let spaces = bridge.managedSpaces(),
+               let wsRows = bridge.allSpaceWindowRows(spaces: spaces)
+            {
+                if !store.filterConfig.includeOtherSpaces || !store.filterConfig.includeHiddenApps {
+                    store.filterConfig.includeOtherSpaces = true
+                    store.filterConfig.includeHiddenApps = true
+                }
+                performFullModeReconcile(apps: apps, spaces: spaces, wsRows: wsRows, isInitialSeed: isInitialSeed)
+                return
+            }
+
+            // If full mode is still considered healthy (transient sleep/display hiccup below threshold),
+            // preserve the existing window snapshot rather than wiping other-space windows.
+            if bridge.isFullModeAvailable && !isInitialSeed {
+                return
+            }
         }
 
         // Degraded / public-API fallback path.
@@ -491,8 +561,17 @@ public final class WindowMonitor: @unchecked Sendable {
             }
         }
 
-        // Resolve per-app AXUIElements concurrently across apps (bounded concurrency) so startup
-        // and reconciliation stay fast even if one app is slow or needs remote-token lookup.
+        // Snapshot existing store records per PID so unresolved handles retain their prior
+        // metadata & MRU order instead of being dropped, and timed-out hung apps don't lose windows.
+        var existingByPID: [pid_t: [WindowID: WindowMetadata]] = [:]
+        for id in store.allTrackedIDs {
+            if let rec = store.record(for: id) {
+                existingByPID[rec.pid, default: [:]][id] = rec
+            }
+        }
+
+        // Resolve per-app AXUIElements concurrently across apps (bounded concurrency & bounded wait)
+        // so a hung app cannot stall the entire window list.
         let filterConfigSnapshot = store.filterConfig
         let resultsLock = OSAllocatedUnfairLock<[PerAppResult]>(initialState: [])
         let group = DispatchGroup()
@@ -501,6 +580,7 @@ public final class WindowMonitor: @unchecked Sendable {
         for app in apps {
             let pidRows = rowsByPID[app.pid] ?? []
             let savedCursor = remoteTokenCursors[app.pid] ?? 0
+            let priorRecords = existingByPID[app.pid] ?? [:]
             group.enter()
             resolveQueue.async { [weak self] in
                 concurrencyLimit.wait()
@@ -514,6 +594,7 @@ public final class WindowMonitor: @unchecked Sendable {
                     wsRows: pidRows,
                     spaces: spaces,
                     cgBoundsByWid: cgBoundsByWid,
+                    priorRecords: priorRecords,
                     filterConfig: filterConfigSnapshot,
                     startCursor: savedCursor
                 )
@@ -521,8 +602,9 @@ public final class WindowMonitor: @unchecked Sendable {
             }
         }
 
-        group.wait()
+        _ = group.wait(timeout: .now() + 0.6)
         let perAppResults = resultsLock.withLock { $0 }
+        let completedPIDs = Set(perAppResults.map(\.pid))
 
         var allMetadata: [WindowMetadata] = []
         var liveWindowIDs = Set<WindowID>()
@@ -539,11 +621,29 @@ public final class WindowMonitor: @unchecked Sendable {
                     registry.register(element: element, pid: res.pid, windowNumber: CGWindowID(rawWid))
                 }
                 subscribeWindowNotifications(pid: res.pid, windowID: wid, element: element)
-                liveWindowIDs.insert(wid)
+            }
+            for meta in res.windows {
+                liveWindowIDs.insert(meta.id)
             }
             allMetadata.append(contentsOf: res.windows)
             if let f = res.focusedID {
                 activeFocusedID = f
+            }
+
+            if !res.unresolvedWindowIDs.isEmpty {
+                scheduleProbeContinuation(pid: res.pid)
+            } else {
+                cancelProbeContinuation(pid: res.pid)
+            }
+        }
+
+        // Preserve existing tracked windows for any slow/hung app that exceeded the 0.6s wait cap.
+        for app in apps where !completedPIDs.contains(app.pid) {
+            if let prior = existingByPID[app.pid] {
+                for (id, meta) in prior {
+                    allMetadata.append(meta)
+                    liveWindowIDs.insert(id)
+                }
             }
         }
 
@@ -589,6 +689,7 @@ public final class WindowMonitor: @unchecked Sendable {
         wsRows: [WindowServerWindowRow],
         spaces: ManagedSpacesSnapshot,
         cgBoundsByWid: [CGWindowID: WindowRect],
+        priorRecords: [WindowID: WindowMetadata],
         filterConfig: WindowFilterConfig,
         startCursor: UInt64
     ) -> PerAppResult {
@@ -664,10 +765,58 @@ public final class WindowMonitor: @unchecked Sendable {
 
         var metadataList: [WindowMetadata] = []
         var resolvedElements: [(WindowID, AXUIElement)] = []
+        var unresolvedWids = Set<CGWindowID>()
         var focusedWindowID: WindowID?
 
         for wid in orderedWidsToEmit {
-            guard let el = elementByWid[wid] else { continue }
+            let windowID = WindowID(UInt64(wid))
+            let row = wsRowByWid[wid]
+            let spaceIDs = row?.spaceIDs ?? (bridge.spaces(for: wid) ?? [])
+            let spaceLocation = mapSpaceClassification(spaces.classify(spaceIDs: spaceIDs))
+            let isFullscreen: Bool
+            if case .fullscreen = spaceLocation { isFullscreen = true } else { isFullscreen = false }
+
+            guard let el = elementByWid[wid] else {
+                // Fix #1: Never drop a WindowServer-confirmed window just because remote-token probing
+                // hit its per-round budget. Retain its prior record & MRU (or emit a provisional record)
+                // and let background continuation probing fill in the AX handle.
+                unresolvedWids.insert(wid)
+
+                if var existing = priorRecords[windowID] {
+                    existing.spaceLocation = spaceLocation
+                    existing.isOnCurrentSpace = spaceLocation.isOnCurrentSpace
+                    existing.isFullScreen = isFullscreen
+                    existing.isAppHidden = app.isHidden || (row?.isHiddenAppTag ?? existing.isAppHidden)
+                    if let cgRect = cgBoundsByWid[wid] {
+                        existing.frame = cgRect
+                    }
+                    if let row {
+                        existing.isMinimized = row.isMinimizedTag || existing.isMinimized
+                    }
+                    metadataList.append(existing)
+                } else if let row {
+                    let provisional = WindowMetadata(
+                        id: windowID,
+                        windowNumber: UInt32(wid),
+                        pid: app.pid,
+                        bundleIdentifier: app.bundleIdentifier,
+                        appName: app.localizedName,
+                        title: "",
+                        role: kAXWindowRole,
+                        subrole: kAXStandardWindowSubrole,
+                        isMinimized: row.isMinimizedTag,
+                        isFullScreen: isFullscreen,
+                        frame: cgBoundsByWid[wid] ?? .zero,
+                        isOnCurrentSpace: spaceLocation.isOnCurrentSpace,
+                        isAppHidden: app.isHidden || row.isHiddenAppTag,
+                        spaceLocation: spaceLocation,
+                        isProvisional: true
+                    )
+                    metadataList.append(provisional)
+                }
+                continue
+            }
+
             AXUtilities.setTimeout(el, seconds: 0.15)
 
             let role = AXUtilities.copyString(el, attribute: kAXRoleAttribute)
@@ -679,7 +828,6 @@ public final class WindowMonitor: @unchecked Sendable {
             }
 
             let title = AXUtilities.copyString(el, attribute: kAXTitleAttribute) ?? ""
-            let row = wsRowByWid[wid]
             let axMinimized = AXUtilities.copyBool(el, attribute: kAXMinimizedAttribute)
             let isMinimized = axMinimized ?? (row?.isMinimizedTag ?? false)
             let isAppHidden = app.isHidden || (row?.isHiddenAppTag ?? false)
@@ -700,16 +848,6 @@ public final class WindowMonitor: @unchecked Sendable {
                 )
             }
 
-            let spaceIDs = row?.spaceIDs ?? (bridge.spaces(for: wid) ?? [])
-            let spaceLocation = mapSpaceClassification(spaces.classify(spaceIDs: spaceIDs))
-            let isFullscreen: Bool
-            if case .fullscreen = spaceLocation {
-                isFullscreen = true
-            } else {
-                isFullscreen = false
-            }
-
-            let windowID = WindowID(UInt64(wid))
             let metadata = WindowMetadata(
                 id: windowID,
                 windowNumber: UInt32(wid),
@@ -724,7 +862,8 @@ public final class WindowMonitor: @unchecked Sendable {
                 frame: frame,
                 isOnCurrentSpace: spaceLocation.isOnCurrentSpace,
                 isAppHidden: isAppHidden,
-                spaceLocation: spaceLocation
+                spaceLocation: spaceLocation,
+                isProvisional: false
             )
 
             metadataList.append(metadata)
@@ -739,10 +878,39 @@ public final class WindowMonitor: @unchecked Sendable {
             pid: app.pid,
             windows: metadataList,
             resolvedElements: resolvedElements,
+            unresolvedWindowIDs: unresolvedWids,
             focusedID: focusedWindowID,
             nextCursor: nextCursor,
             apiDisabled: apiDisabled
         )
+    }
+
+    private func scheduleProbeContinuation(pid: pid_t) {
+        guard isRunning else { return }
+        var state = probeContinuations[pid] ?? ProbeContinuationState()
+        guard state.roundsUsed < Self.maxProbeContinuationRounds else { return }
+        if state.workItem != nil { return }
+
+        state.roundsUsed += 1
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning else { return }
+            self.probeContinuations[pid]?.workItem = nil
+            guard let app = self.currentAppSnapshot(forPID: pid) else {
+                self.probeContinuations.removeValue(forKey: pid)
+                return
+            }
+            self.refreshSingleApp(app)
+            self.publishSnapshot()
+        }
+        state.workItem = item
+        probeContinuations[pid] = state
+        workQueue.asyncAfter(deadline: .now() + Self.probeContinuationDelay, execute: item)
+    }
+
+    private func cancelProbeContinuation(pid: pid_t) {
+        if let state = probeContinuations.removeValue(forKey: pid) {
+            state.workItem?.cancel()
+        }
     }
 
     // MARK: - Public-API Fallback Reconciliation
@@ -800,6 +968,7 @@ public final class WindowMonitor: @unchecked Sendable {
 
     private func handleApplicationTerminated(pid: pid_t) {
         cancelObserverRetry(pid: pid)
+        cancelProbeContinuation(pid: pid)
         remoteTokenCursors.removeValue(forKey: pid)
         removeAppObserver(pid: pid)
 
@@ -866,16 +1035,28 @@ public final class WindowMonitor: @unchecked Sendable {
                     && (row.isOrderedIn || row.isMinimizedTag || row.isHiddenAppTag || row.hasManagedDocumentTag || app.isHidden)
             }
             let cgBounds = captureAllCGWindowBounds()
+            var priorRecords: [WindowID: WindowMetadata] = [:]
+            for id in store.allTrackedIDs {
+                if let rec = store.record(for: id), rec.pid == app.pid {
+                    priorRecords[id] = rec
+                }
+            }
             let res = resolveAppWindowsFullMode(
                 app: app,
                 wsRows: pidRows,
                 spaces: spaces,
                 cgBoundsByWid: cgBounds,
+                priorRecords: priorRecords,
                 filterConfig: store.filterConfig,
                 startCursor: remoteTokenCursors[app.pid] ?? 0
             )
             if let cursor = res.nextCursor { remoteTokenCursors[app.pid] = cursor }
             if res.apiDisabled { onAccessibilityDisabled?() }
+            if !res.unresolvedWindowIDs.isEmpty {
+                scheduleProbeContinuation(pid: app.pid)
+            } else {
+                cancelProbeContinuation(pid: app.pid)
+            }
 
             let incomingIDs = Set(res.windows.map(\.id))
             for (oldID, handle) in registry.handles(forPID: app.pid) where !incomingIDs.contains(oldID) {

@@ -144,6 +144,9 @@ public struct RemoteTokenScanResult: @unchecked Sendable {
 /// Protocol isolating all private macOS WindowServer / HIServices calls behind a clean boundary.
 /// Every method is failable so the rest of TabHop can degrade cleanly to public APIs without crashing.
 public protocol WindowServerBridge: Sendable {
+    /// True if all required private symbols were resolved dynamically at startup.
+    var hasRequiredSymbols: Bool { get }
+    /// True when full mode is currently healthy (symbols loaded and not in consecutive-failure degradation).
     var isFullModeAvailable: Bool { get }
     func managedSpaces() -> ManagedSpacesSnapshot?
     func allSpaceWindowRows(spaces: ManagedSpacesSnapshot) -> [WindowServerWindowRow]?
@@ -161,6 +164,7 @@ public protocol WindowServerBridge: Sendable {
 public final class PublicFallbackWindowServerBridge: WindowServerBridge {
     public init() {}
 
+    public var hasRequiredSymbols: Bool { false }
     public var isFullModeAvailable: Bool { false }
 
     public func managedSpaces() -> ManagedSpacesSnapshot? { nil }

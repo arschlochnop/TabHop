@@ -78,6 +78,9 @@ public struct WindowMetadata: Equatable, Sendable {
     public var isOnCurrentSpace: Bool
     public var isAppHidden: Bool
     public var spaceLocation: WindowSpaceLocation
+    /// True when the window is confirmed by WindowServer, while its AXUIElement handle
+    /// is still being resolved asynchronously in the background.
+    public var isProvisional: Bool
 
     public init(
         id: WindowID,
@@ -93,7 +96,8 @@ public struct WindowMetadata: Equatable, Sendable {
         frame: WindowRect = WindowRect(x: 0, y: 0, width: 800, height: 600),
         isOnCurrentSpace: Bool = true,
         isAppHidden: Bool = false,
-        spaceLocation: WindowSpaceLocation = .currentDesktop
+        spaceLocation: WindowSpaceLocation = .currentDesktop,
+        isProvisional: Bool = false
     ) {
         self.id = id
         self.windowNumber = windowNumber
@@ -109,6 +113,7 @@ public struct WindowMetadata: Equatable, Sendable {
         self.isOnCurrentSpace = isOnCurrentSpace
         self.isAppHidden = isAppHidden
         self.spaceLocation = spaceLocation
+        self.isProvisional = isProvisional
     }
 }
 
