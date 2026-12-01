@@ -3,6 +3,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import os
+import TabHopCore
 
 /// Dynamic (`dlopen`/`dlsym`) implementation of `WindowServerBridge`.
 /// No private frameworks are linked at build time; missing symbols or runtime errors
@@ -54,16 +55,11 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         let postEventRecordTo: PostEventRecordToFn
     }
 
-    private struct HealthState: Sendable {
-        var consecutiveFailures: Int = 0
-        var isDegraded: Bool
-    }
-
     private static let consecutiveFailureThreshold = 5
 
     private let symbols: Symbols?
     private let connectionID: UInt32
-    private let healthLock: OSAllocatedUnfairLock<HealthState>
+    private let healthLock: OSAllocatedUnfairLock<FullModeHealthTracker>
     private let onAvailabilityChanged: (@Sendable (Bool) -> Void)?
 
     public init(onAvailabilityChanged: (@Sendable (Bool) -> Void)? = nil) {
@@ -130,14 +126,24 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
                     postEventRecordTo: postEvent
                 )
                 self.connectionID = cid
-                self.healthLock = OSAllocatedUnfairLock(initialState: HealthState(isDegraded: false))
+                self.healthLock = OSAllocatedUnfairLock(
+                    initialState: FullModeHealthTracker(
+                        hasRequiredSymbols: true,
+                        failureThreshold: Self.consecutiveFailureThreshold
+                    )
+                )
                 return
             }
         }
 
         self.symbols = nil
         self.connectionID = 0
-        self.healthLock = OSAllocatedUnfairLock(initialState: HealthState(isDegraded: true))
+        self.healthLock = OSAllocatedUnfairLock(
+            initialState: FullModeHealthTracker(
+                hasRequiredSymbols: false,
+                failureThreshold: Self.consecutiveFailureThreshold
+            )
+        )
     }
 
     public var hasRequiredSymbols: Bool {
@@ -145,34 +151,18 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
     }
 
     public var isFullModeAvailable: Bool {
-        symbols != nil && !healthLock.withLock { $0.isDegraded }
+        healthLock.withLock { $0.isFullModeActive }
     }
 
-    private func recordSuccess() {
-        guard symbols != nil else { return }
-        let recovered = healthLock.withLock { state -> Bool in
-            state.consecutiveFailures = 0
-            if state.isDegraded {
-                state.isDegraded = false
-                return true
-            }
-            return false
-        }
+    private func recordSuccess(for endpoint: FullModeHealthTracker.Endpoint) {
+        let recovered = healthLock.withLock { $0.recordSuccess(for: endpoint) }
         if recovered {
             onAvailabilityChanged?(true)
         }
     }
 
-    private func recordFailure() {
-        guard symbols != nil else { return }
-        let degradedNow = healthLock.withLock { state -> Bool in
-            state.consecutiveFailures += 1
-            if !state.isDegraded && state.consecutiveFailures >= Self.consecutiveFailureThreshold {
-                state.isDegraded = true
-                return true
-            }
-            return false
-        }
+    private func recordFailure(for endpoint: FullModeHealthTracker.Endpoint) {
+        let degradedNow = healthLock.withLock { $0.recordFailure(for: endpoint) }
         if degradedNow {
             onAvailabilityChanged?(false)
         }
@@ -183,11 +173,11 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         guard let rawDisplays = symbols.copyManagedDisplaySpaces(connectionID)?.takeRetainedValue() as? [[String: Any]],
               !rawDisplays.isEmpty
         else {
-            recordFailure()
+            recordFailure(for: .managedSpaces)
             return nil
         }
 
-        recordSuccess()
+        recordSuccess(for: .managedSpaces)
 
         var spacesByID: [UInt64: ManagedSpaceInfo] = [:]
         var allSpaceIDs: [UInt64] = []
@@ -249,7 +239,7 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
             &setTags,
             &clearTags
         )?.takeRetainedValue() as? [NSNumber] else {
-            recordFailure()
+            recordFailure(for: .allSpaceWindowRows)
             return nil
         }
 
@@ -265,7 +255,7 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
             }
         }
         guard !orderedWids.isEmpty else {
-            recordSuccess()
+            recordSuccess(for: .allSpaceWindowRows)
             return []
         }
 
@@ -273,11 +263,11 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         guard let queryResult = symbols.windowQueryWindows(connectionID, cfWids, 0)?.takeRetainedValue(),
               let iterator = symbols.windowQueryResultCopyWindows(queryResult)?.takeRetainedValue()
         else {
-            recordFailure()
+            recordFailure(for: .allSpaceWindowRows)
             return nil
         }
 
-        recordSuccess()
+        recordSuccess(for: .allSpaceWindowRows)
 
         var rows: [WindowServerWindowRow] = []
         rows.reserveCapacity(orderedWids.count)
@@ -385,10 +375,26 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
                     cursor = eid
                     return false
                 }
-                guard roleErr == .success, (roleValue as? String) == kAXWindowRole else {
+
+                // Remote tokens for Electron/Qt/SwiftUI apps frequently hit a child element
+                // (AXGroup / AXButton / AXMenuButton) inside the target window long before hitting
+                // the AXWindow itself. Ascending via kAXWindowAttribute / kAXParentAttribute
+                // resolves the owning AXWindow immediately (~20ms instead of exhausting budget).
+                let resolvedWindow: AXUIElement?
+                if roleErr == .success, (roleValue as? String) == kAXWindowRole {
+                    resolvedWindow = candidate
+                } else {
+                    resolvedWindow = resolveOwningAXWindow(
+                        from: candidate,
+                        expectedWindowID: wid,
+                        axGetWindow: symbols.axGetWindow
+                    )
+                }
+
+                guard let windowElement = resolvedWindow else {
                     continue
                 }
-                found[wid] = candidate
+                found[wid] = windowElement
                 remaining.remove(wid)
                 if remaining.isEmpty {
                     cursor = eid &+ 1
@@ -418,6 +424,55 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         }
 
         return RemoteTokenScanResult(found: found, nextElementID: cursor >= 65_536 ? 0 : cursor)
+    }
+
+    private func resolveOwningAXWindow(
+        from element: AXUIElement,
+        expectedWindowID: CGWindowID,
+        axGetWindow: AXGetWindowFn
+    ) -> AXUIElement? {
+        func verifyWindow(_ candidate: AXUIElement) -> AXUIElement? {
+            AXUIElementSetMessagingTimeout(candidate, 0.08)
+            var roleVal: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &roleVal) == .success,
+                  (roleVal as? String) == kAXWindowRole
+            else {
+                return nil
+            }
+            var wWid: CGWindowID = 0
+            guard axGetWindow(candidate, &wWid) == .success, wWid == expectedWindowID else {
+                return nil
+            }
+            return candidate
+        }
+
+        var winVal: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &winVal) == .success,
+           let winVal,
+           CFGetTypeID(winVal) == AXUIElementGetTypeID()
+        {
+            let winEl = unsafeDowncast(winVal, to: AXUIElement.self)
+            if let verified = verifyWindow(winEl) {
+                return verified
+            }
+        }
+
+        var current = element
+        for _ in 0..<8 {
+            var parentVal: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentVal) == .success,
+                  let parentVal,
+                  CFGetTypeID(parentVal) == AXUIElementGetTypeID()
+            else {
+                break
+            }
+            let parent = unsafeDowncast(parentVal, to: AXUIElement.self)
+            if let verified = verifyWindow(parent) {
+                return verified
+            }
+            current = parent
+        }
+        return nil
     }
 
     public func focusWindow(pid: pid_t, windowID: CGWindowID, axElement: AXUIElement?) -> Bool {

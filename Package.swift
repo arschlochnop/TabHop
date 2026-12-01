@@ -19,7 +19,7 @@ let package = Package(
         ),
         .target(
             name: "TabHopPrivateAPI",
-            dependencies: [],
+            dependencies: ["TabHopCore"],
             linkerSettings: [
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("CoreGraphics"),

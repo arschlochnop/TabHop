@@ -1,17 +1,26 @@
 import Foundation
 
-/// Tracks runtime health of the private WindowServer bridge.
+/// Tracks runtime health of the private WindowServer bridge per endpoint.
 /// Distinguishes permanent symbol unavailability from transient WindowServer hiccups
-/// (e.g. sleep/wake or display hotplug), and supports automatic recovery when calls succeed again.
+/// (e.g. sleep/wake or display hotplug), prevents one healthy endpoint from masking
+/// another broken endpoint, and supports automatic recovery when all endpoints succeed again.
 public struct FullModeHealthTracker: Equatable, Sendable {
+    public enum Endpoint: String, CaseIterable, Hashable, Sendable {
+        case managedSpaces
+        case allSpaceWindowRows
+    }
+
     public let hasRequiredSymbols: Bool
     public let failureThreshold: Int
-    public private(set) var consecutiveFailures: Int = 0
+    public private(set) var consecutiveFailuresByEndpoint: [Endpoint: Int]
     public private(set) var isDegraded: Bool
 
     public init(hasRequiredSymbols: Bool, failureThreshold: Int = 5) {
         self.hasRequiredSymbols = hasRequiredSymbols
         self.failureThreshold = max(1, failureThreshold)
+        self.consecutiveFailuresByEndpoint = Dictionary(
+            uniqueKeysWithValues: Endpoint.allCases.map { ($0, 0) }
+        )
         self.isDegraded = !hasRequiredSymbols
     }
 
@@ -19,31 +28,109 @@ public struct FullModeHealthTracker: Equatable, Sendable {
         hasRequiredSymbols && !isDegraded
     }
 
-    /// Records a successful private bridge call. Automatically recovers from runtime degradation.
+    public func consecutiveFailures(for endpoint: Endpoint) -> Int {
+        consecutiveFailuresByEndpoint[endpoint] ?? 0
+    }
+
+    /// Records a successful call for `endpoint`.
+    /// Resets only `endpoint`'s failure streak; recovers full mode only once no endpoint
+    /// remains at or above `failureThreshold`.
     /// Returns `true` if `isFullModeActive` transitioned from `false` to `true`.
     @discardableResult
-    public mutating func recordSuccess() -> Bool {
+    public mutating func recordSuccess(for endpoint: Endpoint) -> Bool {
         guard hasRequiredSymbols else { return false }
-        consecutiveFailures = 0
-        if isDegraded {
+        consecutiveFailuresByEndpoint[endpoint] = 0
+        if isDegraded && consecutiveFailuresByEndpoint.values.allSatisfy({ $0 < failureThreshold }) {
             isDegraded = false
             return true
         }
         return false
     }
 
-    /// Records a failed private bridge call. Only transitions to degraded after reaching
-    /// `failureThreshold` consecutive failures so transient sleep/display glitches never stick.
+    /// Records a failed call for `endpoint`.
+    /// Transitions to degraded once `endpoint` reaches `failureThreshold` consecutive failures.
     /// Returns `true` if `isFullModeActive` transitioned from `true` to `false`.
     @discardableResult
-    public mutating func recordFailure() -> Bool {
+    public mutating func recordFailure(for endpoint: Endpoint) -> Bool {
         guard hasRequiredSymbols else { return false }
-        consecutiveFailures += 1
-        if !isDegraded && consecutiveFailures >= failureThreshold {
+        let nextCount = (consecutiveFailuresByEndpoint[endpoint] ?? 0) + 1
+        consecutiveFailuresByEndpoint[endpoint] = nextCount
+        if !isDegraded && nextCount >= failureThreshold {
             isDegraded = true
             return true
         }
         return false
+    }
+}
+
+/// Decides how to handle a WindowServer row whose AX handle was not resolved in the current pass.
+/// Prevents permanent "ghost windows" from non-AX helper surfaces while preserving previously
+/// AX-confirmed windows across transient remote-token probing budgets.
+public struct ProvisionalWindowTracker: Equatable, Sendable {
+    public enum UnresolvedAction: Equatable, Sendable {
+        case retainConfirmedRecord
+        case emitProvisionalAndContinueProbe
+        case dropAsUnresolvable
+    }
+
+    public let maxUnresolvedPasses: Int
+    public private(set) var provisionalPassCounts: [WindowID: Int] = [:]
+    public private(set) var exhaustedUnresolvableIDs: Set<WindowID> = []
+
+    public init(maxUnresolvedPasses: Int = 4) {
+        self.maxUnresolvedPasses = max(1, maxUnresolvedPasses)
+    }
+
+    /// Marks `windowID` as AX-confirmed, clearing any provisional/unresolvable state.
+    public mutating func markResolved(_ windowID: WindowID) {
+        provisionalPassCounts.removeValue(forKey: windowID)
+        exhaustedUnresolvableIDs.remove(windowID)
+    }
+
+    /// Determines whether an unresolved WindowServer entry should keep its confirmed record,
+    /// remain temporarily provisional for continuation probing, or be dropped as unresolvable.
+    public mutating func decideForUnresolved(
+        windowID: WindowID,
+        hasConfirmedPriorRecord: Bool
+    ) -> UnresolvedAction {
+        if hasConfirmedPriorRecord {
+            provisionalPassCounts.removeValue(forKey: windowID)
+            exhaustedUnresolvableIDs.remove(windowID)
+            return .retainConfirmedRecord
+        }
+
+        if exhaustedUnresolvableIDs.contains(windowID) {
+            return .dropAsUnresolvable
+        }
+
+        let nextPass = (provisionalPassCounts[windowID] ?? 0) + 1
+        if nextPass > maxUnresolvedPasses {
+            provisionalPassCounts.removeValue(forKey: windowID)
+            exhaustedUnresolvableIDs.insert(windowID)
+            return .dropAsUnresolvable
+        }
+
+        provisionalPassCounts[windowID] = nextPass
+        return .emitProvisionalAndContinueProbe
+    }
+
+    /// Removes tracking entries for windows that no longer exist in WindowServer.
+    public mutating func pruneVanished(keeping liveWindowIDs: Set<WindowID>) {
+        provisionalPassCounts = provisionalPassCounts.filter { liveWindowIDs.contains($0.key) }
+        exhaustedUnresolvableIDs = exhaustedUnresolvableIDs.intersection(liveWindowIDs)
+    }
+
+    /// Removes tracking entries for a specific set of window IDs (e.g. terminated app).
+    public mutating func removeAll(windowIDs: Set<WindowID>) {
+        for id in windowIDs {
+            provisionalPassCounts.removeValue(forKey: id)
+            exhaustedUnresolvableIDs.remove(id)
+        }
+    }
+
+    public mutating func reset() {
+        provisionalPassCounts.removeAll()
+        exhaustedUnresolvableIDs.removeAll()
     }
 }
 
