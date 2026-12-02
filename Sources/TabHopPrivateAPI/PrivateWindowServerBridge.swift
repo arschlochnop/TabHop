@@ -298,6 +298,38 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         return rows
     }
 
+    public func windowRow(for windowID: CGWindowID) -> WindowServerWindowRow? {
+        guard let symbols, isFullModeAvailable, windowID != 0 else { return nil }
+        let cfWids = [NSNumber(value: windowID)] as CFArray
+        guard let queryResult = symbols.windowQueryWindows(connectionID, cfWids, 0)?.takeRetainedValue(),
+              let iterator = symbols.windowQueryResultCopyWindows(queryResult)?.takeRetainedValue()
+        else {
+            return nil
+        }
+
+        while symbols.windowIteratorAdvance(iterator) {
+            let wid = symbols.windowIteratorGetWindowID(iterator)
+            guard wid == windowID else { continue }
+            let pid = symbols.windowIteratorGetPID(iterator)
+            let level = symbols.windowIteratorGetLevel(iterator)
+            let parentWid = symbols.windowIteratorGetParentID(iterator)
+            let tags = symbols.windowIteratorGetTags(iterator)
+            let attributes = symbols.windowIteratorGetAttributes(iterator)
+            let spaceIDs = self.spaces(for: wid) ?? []
+            return WindowServerWindowRow(
+                windowID: wid,
+                pid: pid,
+                level: level,
+                parentWindowID: parentWid,
+                tags: tags,
+                attributes: attributes,
+                spaceIDs: spaceIDs,
+                zIndex: 0
+            )
+        }
+        return nil
+    }
+
     public func spaces(for windowID: CGWindowID) -> [UInt64]? {
         guard let symbols, isFullModeAvailable else { return nil }
         let arr = [NSNumber(value: windowID)] as CFArray
@@ -344,22 +376,18 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
         found.reserveCapacity(missingWindowIDs.count)
 
         let deadline = CFAbsoluteTimeGetCurrent() + max(0.02, timeBudgetSeconds)
-        // 3,072 IDs per span takes ~0.18s on a responsive app (cleanly within the 0.25s budget),
-        // so genuinely responsive non-AX surfaces finish cleanly without hitting deadline, while
-        // busy/slow apps that hit deadline mid-span keep advancing their cursor without cooldown.
+        // Scan a single forward span [startElementID, startElementID + maxSweepSpan) without
+        // wrap-around so cumulative coverage advances monotonically across passes.
         let maxSweepSpan: UInt64 = 3_072
         var cursor = startElementID
-        var scannedCount = 0
-        var hitUnresponsive = false
-        var hitAPIDisabled = false
-        var hitDeadline = false
+        var stopReason: RemoteTokenScanStopReason = .spanCompleted
 
-        func scanRange(_ range: Range<UInt64>) -> Bool {
+        func scanRange(_ range: Range<UInt64>, updateCursor: Bool) -> Bool {
             for eid in range {
                 // Check deadline on EVERY iteration so a hung app cannot stretch one pass past budget.
                 if CFAbsoluteTimeGetCurrent() >= deadline {
-                    cursor = eid
-                    hitDeadline = true
+                    if updateCursor { cursor = eid }
+                    stopReason = .timeBudgetReached
                     return false
                 }
                 var idField = eid
@@ -371,29 +399,28 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
                 var wid: CGWindowID = 0
                 let widErr = symbols.axGetWindow(candidate, &wid)
                 if widErr == .cannotComplete {
-                    cursor = eid
-                    hitUnresponsive = true
+                    if updateCursor { cursor = eid }
+                    stopReason = .appUnresponsive
                     return false
                 }
                 if widErr == .apiDisabled {
-                    cursor = eid
-                    hitAPIDisabled = true
+                    if updateCursor { cursor = eid }
+                    stopReason = .apiDisabled
                     return false
                 }
-                scannedCount += 1
                 guard widErr == .success, remaining.contains(wid) else {
                     continue
                 }
                 var roleValue: CFTypeRef?
                 let roleErr = AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &roleValue)
                 if roleErr == .cannotComplete {
-                    cursor = eid
-                    hitUnresponsive = true
+                    if updateCursor { cursor = eid }
+                    stopReason = .appUnresponsive
                     return false
                 }
                 if roleErr == .apiDisabled {
-                    cursor = eid
-                    hitAPIDisabled = true
+                    if updateCursor { cursor = eid }
+                    stopReason = .apiDisabled
                     return false
                 }
 
@@ -418,56 +445,50 @@ public final class PrivateWindowServerBridge: WindowServerBridge, @unchecked Sen
                 found[wid] = windowElement
                 remaining.remove(wid)
                 if remaining.isEmpty {
-                    cursor = eid &+ 1
+                    if updateCursor { cursor = eid &+ 1 }
+                    stopReason = .foundAll
                     return true
                 }
             }
-            cursor = range.upperBound
+            if updateCursor {
+                cursor = range.upperBound
+            }
             return false
         }
 
-        // First scan from 0..<512 quickly if cursor > 512, because freshly created windows often occupy low IDs.
+        // Fast-path: when starting above 512, quickly probe 0..<512 first because newly created
+        // windows frequently occupy low element IDs. Never rewinds the main cursor.
         if startElementID > 512 {
-            if scanRange(0..<512) {
+            if scanRange(0..<512, updateCursor: false) {
                 return RemoteTokenScanResult(
                     found: found,
                     nextElementID: startElementID,
-                    appUnresponsive: false,
-                    apiDisabled: false,
-                    scannedCount: scannedCount,
-                    completedFullSpan: true
+                    stopReason: .foundAll
+                )
+            }
+            if stopReason == .appUnresponsive || stopReason == .apiDisabled || stopReason == .timeBudgetReached {
+                return RemoteTokenScanResult(
+                    found: found,
+                    nextElementID: startElementID,
+                    stopReason: stopReason
                 )
             }
         }
 
         let end = startElementID &+ maxSweepSpan
-        if !hitUnresponsive && !hitAPIDisabled && !hitDeadline {
-            if !scanRange(startElementID..<end) && remaining.isEmpty {
-                return RemoteTokenScanResult(
-                    found: found,
-                    nextElementID: cursor,
-                    appUnresponsive: false,
-                    apiDisabled: false,
-                    scannedCount: scannedCount,
-                    completedFullSpan: true
-                )
-            }
+        stopReason = .spanCompleted
+        if scanRange(startElementID..<end, updateCursor: true) || remaining.isEmpty {
+            return RemoteTokenScanResult(
+                found: found,
+                nextElementID: cursor,
+                stopReason: .foundAll
+            )
         }
 
-        // Wrap back to 0 if we started mid-stream and still have budget.
-        if !remaining.isEmpty && startElementID > 0 && !hitUnresponsive && !hitAPIDisabled && !hitDeadline && CFAbsoluteTimeGetCurrent() < deadline {
-            let wrapEnd = min(startElementID, maxSweepSpan)
-            _ = scanRange(0..<wrapEnd)
-        }
-
-        let completedFullSpan = !hitUnresponsive && !hitAPIDisabled && !hitDeadline
         return RemoteTokenScanResult(
             found: found,
-            nextElementID: cursor >= 65_536 ? 0 : cursor,
-            appUnresponsive: hitUnresponsive,
-            apiDisabled: hitAPIDisabled,
-            scannedCount: scannedCount,
-            completedFullSpan: completedFullSpan
+            nextElementID: cursor,
+            stopReason: stopReason
         )
     }
 

@@ -66,7 +66,7 @@ public final class WindowMonitor: @unchecked Sendable {
     private let reconcileCoalescerLock = OSAllocatedUnfairLock(initialState: ReconcileCoalescer())
 
     private var store: WindowListStore
-    private var provisionalTracker = ProvisionalWindowTracker(maxUnresolvedPasses: ProbeScheduler.maxProbeRounds)
+    private var probeTracker = ProbeCoverageTracker()
     private var fullModePassGeneration: UInt64 = 0
     private var activePass: ActivePassContext?
     private var destroyedDuringCurrentPass = Set<WindowID>()
@@ -276,7 +276,7 @@ public final class WindowMonitor: @unchecked Sendable {
             destroyedDuringCurrentPass.removeAll()
             fullModePassGeneration &+= 1
             probeScheduler.stop()
-            provisionalTracker.reset()
+            probeTracker.reset()
             lastSpacesSnapshot = nil
             lastWSRowsByPID.removeAll()
             lastCGBoundsByWid.removeAll()
@@ -434,7 +434,7 @@ public final class WindowMonitor: @unchecked Sendable {
             queue: .main
         ) { [weak self] _ in
             self?.workQueue.async { [weak self] in
-                self?.provisionalTracker.clearExhaustedCooldowns()
+                self?.probeTracker.relaxCooldowns(at: CFAbsoluteTimeGetCurrent())
             }
             MainActor.assumeIsolated {
                 self?.requestCoalescedReconcile(isInitialSeed: false)
@@ -452,7 +452,7 @@ public final class WindowMonitor: @unchecked Sendable {
             queue: .main
         ) { [weak self] _ in
             self?.workQueue.async { [weak self] in
-                self?.provisionalTracker.clearExhaustedCooldowns()
+                self?.probeTracker.relaxCooldowns(at: CFAbsoluteTimeGetCurrent())
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 MainActor.assumeIsolated {
@@ -727,7 +727,7 @@ public final class WindowMonitor: @unchecked Sendable {
         if allAppsCompleted {
             var keepForTracker = observedWSIDs
             keepForTracker.formUnion(liveWindowIDs)
-            provisionalTracker.pruneVanished(keeping: keepForTracker)
+            probeTracker.pruneVanished(keeping: keepForTracker)
             destroyedDuringCurrentPass.removeAll()
         }
 
@@ -891,43 +891,73 @@ public final class WindowMonitor: @unchecked Sendable {
             }
         }
 
+        // If this result came from a background probe step, advance ProbeCoverageTracker first so
+        // any window that just finished full [0, coverageLimit) coverage immediately enters cooldown
+        // before AppResultMerger computes the surviving visible set.
+        if result.isIncrementalProbe,
+           let outcome = result.probeOutcome,
+           let nextCursor = result.probeNextCursor
+        {
+            let resolvedIDs = Set(result.resolvedWindows.map(\.id))
+            let stillUnresolvedIDs = Set(result.unresolvedCandidates.map(\.windowID))
+            _ = probeTracker.recordProbeStep(
+                pid: result.pid,
+                resolvedIDs: resolvedIDs,
+                stillUnresolvedIDs: stillUnresolvedIDs,
+                nextCursor: nextCursor,
+                outcome: outcome,
+                now: now
+            )
+        }
+
+        let isAppExcluded: Bool = {
+            guard let bundleID = app.bundleIdentifier else { return false }
+            return store.filterConfig.excludedBundleIDs.contains(bundleID)
+        }()
+
         let mergeInput = AppResultMergeInput(
             pid: result.pid,
             bundleIdentifier: app.bundleIdentifier,
             appName: app.localizedName,
             appIsHidden: app.isHidden,
+            isAppExcluded: isAppExcluded,
             resolvedWindows: baseResolvedWindows,
             unresolvedCandidates: result.unresolvedCandidates,
             priorRecords: priorRecords,
-            didCompleteCleanSweep: result.didCompleteCleanSweep,
             now: now
         )
-        let merged = AppResultMerger.merge(mergeInput, tracker: &provisionalTracker)
+        let merged = AppResultMerger.merge(mergeInput, tracker: &probeTracker)
 
         // Filter out any window that closed in WindowServer or emitted an AX destroy notification
         // while the async resolution / probe was in flight.
+        // Live sampling on macOS 26.7.1 confirmed CGWindowListCopyWindowInfo([.optionAll]) includes
+        // minimized windows on both current and other spaces, so all windows are filtered uniformly.
         let filteredWindows = merged.finalWindows.filter { meta in
             if destroyedWindowIDs.contains(meta.id) {
                 return false
             }
             if let rawWid = meta.windowNumber {
-                // Keep AX-confirmed minimized windows even if CGWindowList omits them;
-                // Stage 2 Item 7 will empirically verify whether CGWindowList always includes them.
-                if !meta.isMinimized || meta.isProvisional {
-                    guard effectiveLiveWids.contains(CGWindowID(rawWid)) else {
-                        return false
-                    }
+                guard effectiveLiveWids.contains(CGWindowID(rawWid)) else {
+                    return false
                 }
             }
             return true
         }
 
         let liveWindowIDSet = Set(effectiveLiveWids.map { WindowID(UInt64($0)) })
-        let activeProbeIDs = merged.probeWindowIDs.filter { id in
+        let activeProbeCandidates = merged.probeWindowIDs.filter { id in
             !destroyedWindowIDs.contains(id) && liveWindowIDSet.contains(id)
         }
-        let exhaustedNow = provisionalTracker.activeExhaustedIDs(at: now)
-        let probeableIDs = activeProbeIDs.subtracting(exhaustedNow)
+        let probeableIDs: Set<WindowID>
+        if isAppExcluded {
+            probeableIDs = []
+        } else {
+            probeableIDs = probeTracker.registerPending(
+                pid: result.pid,
+                windowIDs: activeProbeCandidates,
+                now: now
+            )
+        }
 
         // Register AX elements & per-window subscriptions for surviving resolved windows.
         let survivingIDs = Set(filteredWindows.map(\.id))
@@ -960,7 +990,7 @@ public final class WindowMonitor: @unchecked Sendable {
             publishSnapshot()
         }
 
-        // Handoff unresolved windows to background ProbeScheduler.
+        // Handoff unresolved windows to background ProbeScheduler (skipped for excluded apps).
         if !probeableIDs.isEmpty, let spacesForProbe {
             let candidatesByID = Dictionary(
                 result.unresolvedCandidates.map { ($0.windowID, $0) },
@@ -973,6 +1003,7 @@ public final class WindowMonitor: @unchecked Sendable {
             let request = ProbeScheduler.ProbeRequest(
                 app: app,
                 targetWindowIDs: probeableIDs,
+                startCursor: probeTracker.startCursor(forPID: result.pid),
                 candidatesByID: candidatesByID,
                 wsRowsByWid: wsRowsByWid,
                 spaces: spacesForProbe,
@@ -1125,14 +1156,13 @@ public final class WindowMonitor: @unchecked Sendable {
 
     private func handleApplicationTerminated(pid: pid_t) {
         probeScheduler.cancel(pid: pid)
-        probeScheduler.clearCursor(pid: pid)
         observerManager.removeAppObserver(pid: pid)
         lastWSRowsByPID.removeValue(forKey: pid)
 
         let removedIDs = Set(registry.handles(forPID: pid).keys).union(
             store.allTrackedIDs.filter { store.record(for: $0)?.pid == pid }
         )
-        provisionalTracker.removeAll(windowIDs: removedIDs)
+        probeTracker.removeApp(pid: pid, windowIDs: removedIDs)
         destroyedDuringCurrentPass.formUnion(removedIDs)
         registry.removeAll(forPID: pid)
         store.removeAllWindows(forPID: pid)
@@ -1170,9 +1200,13 @@ public final class WindowMonitor: @unchecked Sendable {
         }
 
         if let targetWindow,
-           let metadata = resolver.buildSingleWindowMetadata(for: targetWindow, app: app)
+           let metadata = resolver.buildSingleWindowMetadata(
+               for: targetWindow,
+               app: app,
+               minimumWindowSize: store.filterConfig.minimumWindowSize
+           )
         {
-            provisionalTracker.markResolved(metadata.id)
+            probeTracker.markResolved(metadata.id)
             observerManager.subscribeWindowNotifications(pid: app.pid, windowID: metadata.id, element: targetWindow)
             store.upsert(metadata, promoteToFront: true)
             let isIncluded = WindowFilter.shouldInclude(metadata, config: store.filterConfig)
@@ -1264,9 +1298,13 @@ public final class WindowMonitor: @unchecked Sendable {
 
         case kAXWindowCreatedNotification:
             guard let app = currentAppSnapshot(forPID: pid) else { return }
-            if let metadata = resolver.buildSingleWindowMetadata(for: element, app: app) {
+            if let metadata = resolver.buildSingleWindowMetadata(
+                for: element,
+                app: app,
+                minimumWindowSize: store.filterConfig.minimumWindowSize
+            ) {
                 destroyedDuringCurrentPass.remove(metadata.id)
-                provisionalTracker.markResolved(metadata.id)
+                probeTracker.markResolved(metadata.id)
                 observerManager.subscribeWindowNotifications(pid: pid, windowID: metadata.id, element: element)
                 store.upsert(metadata, promoteToFront: app.isActive)
                 if app.isActive && WindowFilter.shouldInclude(metadata, config: store.filterConfig) {
@@ -1307,9 +1345,13 @@ public final class WindowMonitor: @unchecked Sendable {
                     snapshotLock.withLock { $0.activeFocusedWindowID = included ? existingID : nil }
                     publishSnapshot()
                 }
-            } else if let metadata = resolver.buildSingleWindowMetadata(for: windowElement, app: app) {
+            } else if let metadata = resolver.buildSingleWindowMetadata(
+                for: windowElement,
+                app: app,
+                minimumWindowSize: store.filterConfig.minimumWindowSize
+            ) {
                 destroyedDuringCurrentPass.remove(metadata.id)
-                provisionalTracker.markResolved(metadata.id)
+                probeTracker.markResolved(metadata.id)
                 observerManager.subscribeWindowNotifications(pid: pid, windowID: metadata.id, element: windowElement)
                 store.upsert(metadata, promoteToFront: !metadata.isMinimized)
                 let included = WindowFilter.shouldInclude(metadata, config: store.filterConfig)

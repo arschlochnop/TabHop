@@ -63,15 +63,53 @@ public struct FullModeHealthTracker: Equatable, Sendable {
     }
 }
 
-/// Decides how to handle a WindowServer row whose AX handle was not resolved in the current pass.
-/// - Previously AX-confirmed windows are always retained across transient probe misses.
-/// - Unresponsive or time-truncated probe rounds NEVER count toward cooldown, preventing frozen,
-///   slow-booting, or high-element-ID apps from having real other-Space windows hidden.
-/// - Only full, clean responsive sweeps that find no AX handle count toward cooldown.
-/// - Once a window fails probing and enters cooldown, it is remembered in `previouslyFailedIDs`:
-///   when cooldown expires or Space changes, it is silently re-probed in the background
-///   (`.suppressDisplayAndContinueProbe`) without flashing back as a ghost entry in the switcher.
-public struct ProvisionalWindowTracker: Equatable, Sendable {
+/// Core-level outcome of a single remote-token probe step.
+public enum ProbeStopOutcome: Equatable, Sendable {
+    case foundAll
+    case spanCompleted
+    case timeBudgetReached
+    case appUnresponsive
+    case apiDisabled
+}
+
+/// Per-application cumulative remote-token coverage state.
+public struct AppProbeCoverageState: Equatable, Sendable {
+    public var cursor: UInt64
+    public var pendingWindowIDs: Set<WindowID>
+    public var coveredUpperBound: UInt64
+
+    public init(
+        cursor: UInt64 = 0,
+        pendingWindowIDs: Set<WindowID> = [],
+        coveredUpperBound: UInt64 = 0
+    ) {
+        self.cursor = cursor
+        self.pendingWindowIDs = pendingWindowIDs
+        self.coveredUpperBound = coveredUpperBound
+    }
+}
+
+/// Escalating cooldown entry for a window that remained unresolvable after full coverage.
+public struct ProbeCooldownState: Equatable, Sendable {
+    public var level: Int
+    public var until: TimeInterval
+
+    public init(level: Int, until: TimeInterval) {
+        self.level = level
+        self.until = until
+    }
+}
+
+/// Cumulative-coverage probe tracker with escalating cooldown (`30s → 2m → 10m` cap).
+/// - Tracks per-app `[0, coverageLimit)` continuous remote-token coverage instead of round counts.
+/// - Resets cursor & coverage to 0 whenever a new unresolved window joins an app's pending set.
+/// - Time-budget truncation simply pauses and resumes from `cursor` on the next step.
+/// - Unresponsive / permission-disabled stops never advance cursor or coverage.
+/// - Only when `coveredUpperBound >= coverageLimit` cleanly do still-unresolved windows enter
+///   escalating cooldown and `previouslyFailedIDs` (silent background re-probing, zero ghost flash).
+/// - Space switches / wake relax cooldown by 1 escalation level (capping remaining duration to the
+///   lower tier without clearing level 0's remaining timer).
+public struct ProbeCoverageTracker: Equatable, Sendable {
     public enum UnresolvedAction: Equatable, Sendable {
         case retainConfirmedRecord
         case emitProvisionalAndContinueProbe
@@ -79,106 +117,218 @@ public struct ProvisionalWindowTracker: Equatable, Sendable {
         case dropAsUnresolvable
     }
 
-    public let maxUnresolvedPasses: Int
-    public let cooldownSeconds: TimeInterval
-    public private(set) var provisionalPassCounts: [WindowID: Int] = [:]
-    public private(set) var exhaustedUnresolvableUntil: [WindowID: TimeInterval] = [:]
+    public static let defaultCoverageLimit: UInt64 = 16_384
+    public static let defaultCooldownDurations: [TimeInterval] = [30.0, 120.0, 600.0]
+
+    public let coverageLimit: UInt64
+    public let cooldownDurations: [TimeInterval]
+    public private(set) var appStates: [Int32: AppProbeCoverageState] = [:]
+    public private(set) var cooldowns: [WindowID: ProbeCooldownState] = [:]
     public private(set) var previouslyFailedIDs: Set<WindowID> = []
 
-    public init(maxUnresolvedPasses: Int = 4, cooldownSeconds: TimeInterval = 30.0) {
-        self.maxUnresolvedPasses = max(1, maxUnresolvedPasses)
-        self.cooldownSeconds = max(1.0, cooldownSeconds)
+    public init(
+        coverageLimit: UInt64 = ProbeCoverageTracker.defaultCoverageLimit,
+        cooldownDurations: [TimeInterval] = ProbeCoverageTracker.defaultCooldownDurations
+    ) {
+        self.coverageLimit = max(512, coverageLimit)
+        self.cooldownDurations = cooldownDurations.isEmpty ? Self.defaultCooldownDurations : cooldownDurations
     }
 
-    /// Window IDs currently in active cooldown (should be skipped during remote-token probing).
-    public func activeExhaustedIDs(at now: TimeInterval) -> Set<WindowID> {
+    public func isInCooldown(_ windowID: WindowID, at now: TimeInterval) -> Bool {
+        guard let entry = cooldowns[windowID] else { return false }
+        return now < entry.until
+    }
+
+    public func activeCooldownIDs(at now: TimeInterval) -> Set<WindowID> {
         var active = Set<WindowID>()
-        for (id, expiry) in exhaustedUnresolvableUntil where now < expiry {
+        for (id, entry) in cooldowns where now < entry.until {
             active.insert(id)
         }
         return active
     }
 
-    /// Marks `windowID` as AX-confirmed, clearing all provisional/failure/cooldown state.
+    public func startCursor(forPID pid: Int32) -> UInt64 {
+        appStates[pid]?.cursor ?? 0
+    }
+
+    /// Marks `windowID` as AX-confirmed, clearing cooldown, failure history, and pending set membership.
     public mutating func markResolved(_ windowID: WindowID) {
-        provisionalPassCounts.removeValue(forKey: windowID)
-        exhaustedUnresolvableUntil.removeValue(forKey: windowID)
+        cooldowns.removeValue(forKey: windowID)
         previouslyFailedIDs.remove(windowID)
+        for pid in Array(appStates.keys) {
+            if var state = appStates[pid], state.pendingWindowIDs.remove(windowID) != nil {
+                if state.pendingWindowIDs.isEmpty {
+                    appStates.removeValue(forKey: pid)
+                } else {
+                    appStates[pid] = state
+                }
+            }
+        }
     }
 
-    /// Clears temporary cooldown timers (e.g. on Space change or wake from sleep) so cooled-down
-    /// windows get a fresh background re-probe opportunity, while keeping `previouslyFailedIDs`
-    /// intact so non-AX ghost surfaces never flash back into the visible switcher list.
-    public mutating func clearExhaustedCooldowns() {
-        exhaustedUnresolvableUntil.removeAll()
-        provisionalPassCounts.removeAll()
-    }
-
-    /// Determines whether an unresolved WindowServer entry should keep its confirmed record,
-    /// show temporarily as provisional (first-seen only), re-probe silently without displaying
-    /// (previously failed), or stay dropped during cooldown.
-    public mutating func decideForUnresolved(
+    /// Determines display & probing action for an unresolved candidate.
+    public func decideDisplayForUnresolved(
         windowID: WindowID,
         hasConfirmedPriorRecord: Bool,
-        didCompleteCleanSweep: Bool,
+        isMinimized: Bool,
         now: TimeInterval
     ) -> UnresolvedAction {
         if hasConfirmedPriorRecord {
-            provisionalPassCounts.removeValue(forKey: windowID)
-            exhaustedUnresolvableUntil.removeValue(forKey: windowID)
-            previouslyFailedIDs.remove(windowID)
             return .retainConfirmedRecord
         }
-
-        if let expiry = exhaustedUnresolvableUntil[windowID] {
-            if now < expiry {
-                return .dropAsUnresolvable
-            }
-            // Cooldown expired: allow silent background re-probing (previouslyFailedIDs stays set).
-            exhaustedUnresolvableUntil.removeValue(forKey: windowID)
-            provisionalPassCounts.removeValue(forKey: windowID)
-        }
-
-        let hasFailedBefore = previouslyFailedIDs.contains(windowID)
-
-        // Never count rounds where the app was unresponsive or hit the time budget mid-sweep.
-        guard didCompleteCleanSweep else {
-            return hasFailedBefore ? .suppressDisplayAndContinueProbe : .emitProvisionalAndContinueProbe
-        }
-
-        let nextPass = (provisionalPassCounts[windowID] ?? 0) + 1
-        // Previously-failed entries only need 1 silent re-probe pass before returning to cooldown.
-        let allowedPasses = hasFailedBefore ? 1 : maxUnresolvedPasses
-        if nextPass > allowedPasses {
-            provisionalPassCounts.removeValue(forKey: windowID)
-            exhaustedUnresolvableUntil[windowID] = now + cooldownSeconds
-            previouslyFailedIDs.insert(windowID)
+        if isInCooldown(windowID, at: now) {
             return .dropAsUnresolvable
         }
-
-        provisionalPassCounts[windowID] = nextPass
-        return hasFailedBefore ? .suppressDisplayAndContinueProbe : .emitProvisionalAndContinueProbe
+        // Minimized windows without an AX handle cannot be unminimized when clicked,
+        // so never emit a non-interactive provisional tile; still allow silent background probing.
+        if isMinimized {
+            return .suppressDisplayAndContinueProbe
+        }
+        if previouslyFailedIDs.contains(windowID) {
+            return .suppressDisplayAndContinueProbe
+        }
+        return .emitProvisionalAndContinueProbe
     }
 
-    /// Removes tracking entries for windows that no longer exist in WindowServer.
+    /// Registers `windowIDs` for probing under `pid`, returning the subset eligible to probe now
+    /// (excluding windows currently in active cooldown). Resets cursor & coverage to 0 whenever a
+    /// new window ID joins the app's pending set.
+    @discardableResult
+    public mutating func registerPending(
+        pid: Int32,
+        windowIDs: Set<WindowID>,
+        now: TimeInterval
+    ) -> Set<WindowID> {
+        let eligible = windowIDs.filter { !isInCooldown($0, at: now) }
+        guard !eligible.isEmpty else {
+            appStates.removeValue(forKey: pid)
+            return []
+        }
+
+        var state = appStates[pid] ?? AppProbeCoverageState()
+        if !eligible.isSubset(of: state.pendingWindowIDs) {
+            // New unresolved window appeared for this app: restart continuous coverage from 0.
+            state.cursor = 0
+            state.coveredUpperBound = 0
+        }
+        state.pendingWindowIDs = eligible
+        appStates[pid] = state
+        return eligible
+    }
+
+    /// Records one completed probe step for `pid`.
+    /// Returns the set of window IDs that just completed full `[0, coverageLimit)` coverage without
+    /// resolution and entered escalating cooldown.
+    @discardableResult
+    public mutating func recordProbeStep(
+        pid: Int32,
+        resolvedIDs: Set<WindowID>,
+        stillUnresolvedIDs: Set<WindowID>,
+        nextCursor: UInt64,
+        outcome: ProbeStopOutcome,
+        now: TimeInterval
+    ) -> Set<WindowID> {
+        for id in resolvedIDs {
+            markResolved(id)
+        }
+
+        var state = appStates[pid] ?? AppProbeCoverageState(pendingWindowIDs: stillUnresolvedIDs)
+        state.pendingWindowIDs.subtract(resolvedIDs)
+
+        switch outcome {
+        case .appUnresponsive, .apiDisabled:
+            // Do NOT advance cursor or coverage when the app failed to respond.
+            if !stillUnresolvedIDs.isEmpty {
+                state.pendingWindowIDs.formUnion(stillUnresolvedIDs)
+                appStates[pid] = state
+            } else if state.pendingWindowIDs.isEmpty {
+                appStates.removeValue(forKey: pid)
+            } else {
+                appStates[pid] = state
+            }
+            return []
+
+        case .foundAll:
+            state.cursor = max(state.cursor, nextCursor)
+            state.coveredUpperBound = max(state.coveredUpperBound, nextCursor)
+            if state.pendingWindowIDs.isEmpty && stillUnresolvedIDs.isEmpty {
+                appStates.removeValue(forKey: pid)
+            } else {
+                state.pendingWindowIDs = stillUnresolvedIDs
+                appStates[pid] = state
+            }
+            return []
+
+        case .spanCompleted, .timeBudgetReached:
+            state.cursor = max(state.cursor, nextCursor)
+            state.coveredUpperBound = max(state.coveredUpperBound, nextCursor)
+            state.pendingWindowIDs = stillUnresolvedIDs
+
+            guard !stillUnresolvedIDs.isEmpty else {
+                appStates.removeValue(forKey: pid)
+                return []
+            }
+
+            if state.coveredUpperBound >= coverageLimit {
+                // Full responsive coverage achieved with no AX handle found -> escalate cooldown.
+                for id in stillUnresolvedIDs {
+                    let nextLevel: Int
+                    if let existing = cooldowns[id] {
+                        nextLevel = min(existing.level + 1, cooldownDurations.count - 1)
+                    } else {
+                        nextLevel = 0
+                    }
+                    let duration = cooldownDurations[nextLevel]
+                    cooldowns[id] = ProbeCooldownState(level: nextLevel, until: now + duration)
+                    previouslyFailedIDs.insert(id)
+                }
+                appStates.removeValue(forKey: pid)
+                return stillUnresolvedIDs
+            }
+
+            appStates[pid] = state
+            return []
+        }
+    }
+
+    /// Relaxes escalating cooldowns by one tier on Space change / wake:
+    /// - Level > 0: decrements level by 1 and caps remaining `until` to `now + duration(newLevel)`.
+    /// - Level == 0: keeps level 0 and leaves the remaining 30s timer intact.
+    public mutating func relaxCooldowns(at now: TimeInterval) {
+        for (id, entry) in cooldowns {
+            guard entry.level > 0 else { continue }
+            let lowerLevel = entry.level - 1
+            let cappedUntil = min(entry.until, now + cooldownDurations[lowerLevel])
+            cooldowns[id] = ProbeCooldownState(level: lowerLevel, until: cappedUntil)
+        }
+    }
+
     public mutating func pruneVanished(keeping liveWindowIDs: Set<WindowID>) {
-        provisionalPassCounts = provisionalPassCounts.filter { liveWindowIDs.contains($0.key) }
-        exhaustedUnresolvableUntil = exhaustedUnresolvableUntil.filter { liveWindowIDs.contains($0.key) }
+        cooldowns = cooldowns.filter { liveWindowIDs.contains($0.key) }
         previouslyFailedIDs = previouslyFailedIDs.intersection(liveWindowIDs)
+        for pid in Array(appStates.keys) {
+            if var state = appStates[pid] {
+                state.pendingWindowIDs = state.pendingWindowIDs.intersection(liveWindowIDs)
+                if state.pendingWindowIDs.isEmpty {
+                    appStates.removeValue(forKey: pid)
+                } else {
+                    appStates[pid] = state
+                }
+            }
+        }
     }
 
-    /// Removes tracking entries for a specific set of window IDs (e.g. terminated app).
-    public mutating func removeAll(windowIDs: Set<WindowID>) {
+    public mutating func removeApp(pid: Int32, windowIDs: Set<WindowID>) {
+        appStates.removeValue(forKey: pid)
         for id in windowIDs {
-            provisionalPassCounts.removeValue(forKey: id)
-            exhaustedUnresolvableUntil.removeValue(forKey: id)
+            cooldowns.removeValue(forKey: id)
             previouslyFailedIDs.remove(id)
         }
     }
 
     public mutating func reset() {
-        provisionalPassCounts.removeAll()
-        exhaustedUnresolvableUntil.removeAll()
+        appStates.removeAll()
+        cooldowns.removeAll()
         previouslyFailedIDs.removeAll()
     }
 }

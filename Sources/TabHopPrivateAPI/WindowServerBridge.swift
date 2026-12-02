@@ -105,60 +105,67 @@ public struct WindowServerWindowRow: Sendable {
         self.zIndex = zIndex
     }
 
-    /// Standard document/app window bit (excludes fullscreen backdrop/titlebar chrome).
+    /// Standard document/app window bit (bit 0 in SkyLight tags; excludes fullscreen backdrop/titlebar chrome; verified live on macOS 26.7.1).
     public var isDocumentSurface: Bool {
         (tags & 0x1) != 0
     }
 
-    /// Ordered-in on its Space.
+    /// Ordered-in on its Space (bit 1 of attributes = 0x2; verified live on macOS 26.7.1 across current desktop,
+    /// other desktops, and native fullscreen spaces).
     public var isOrderedIn: Bool {
         (attributes & 0x2) != 0
     }
 
-    /// Minimized window bit (bit 60 in SkyLight window tags).
+    /// Minimized window bit (bit 60 in SkyLight window tags; verified live on macOS 26.7.1:
+    /// e.g. 0x1300000100480001 on both current and other-desktop minimized windows).
     public var isMinimizedTag: Bool {
         (tags & (1 << 60)) != 0
     }
 
-    /// Hidden application bit (bit 39 in SkyLight window tags).
+    /// Hidden application bit (bit 39 in SkyLight window tags; verified live on macOS 26.7.1:
+    /// e.g. 0x0000008100480001 on Cmd+H hidden apps across spaces).
     public var isHiddenAppTag: Bool {
         (tags & (1 << 39)) != 0
     }
 
-    /// Persisted/minimized document surface tag observed on managed spaces.
+    /// Managed document surface bits (bits 56-57 = 0x0300000000000000; verified live on macOS 26.7.1).
+    /// Note: These bits remain set even on Cmd+W ordered-out windows (e.g. Music `tags=0x0300000100480001 attr=0x1`),
+    /// so candidate filtering does NOT rely on them to accept ordered-out surfaces.
     public var hasManagedDocumentTag: Bool {
         (tags & 0x300000000000000) != 0
     }
 }
 
+/// Exact reason why `resolveMissingAXElements` stopped scanning `[startElementID, startElementID + span)`.
+public enum RemoteTokenScanStopReason: Equatable, Sendable {
+    case foundAll
+    case spanCompleted
+    case timeBudgetReached
+    case appUnresponsive
+    case apiDisabled
+}
+
 public struct RemoteTokenScanResult: @unchecked Sendable {
     public let found: [CGWindowID: AXUIElement]
     public let nextElementID: UInt64
-    public let appUnresponsive: Bool
-    public let apiDisabled: Bool
-    public let scannedCount: Int
-    public let completedFullSpan: Bool
+    public let stopReason: RemoteTokenScanStopReason
 
-    /// True only when the target app responded normally (no `.cannotComplete`/`.apiDisabled`)
-    /// and completed the full probe span without being cut short by the time budget.
-    public var didCompleteCleanSweep: Bool {
-        !appUnresponsive && !apiDisabled && completedFullSpan
+    public var appUnresponsive: Bool {
+        stopReason == .appUnresponsive
+    }
+
+    public var apiDisabled: Bool {
+        stopReason == .apiDisabled
     }
 
     public init(
         found: [CGWindowID: AXUIElement],
         nextElementID: UInt64,
-        appUnresponsive: Bool = false,
-        apiDisabled: Bool = false,
-        scannedCount: Int = 0,
-        completedFullSpan: Bool = false
+        stopReason: RemoteTokenScanStopReason = .spanCompleted
     ) {
         self.found = found
         self.nextElementID = nextElementID
-        self.appUnresponsive = appUnresponsive
-        self.apiDisabled = apiDisabled
-        self.scannedCount = scannedCount
-        self.completedFullSpan = completedFullSpan
+        self.stopReason = stopReason
     }
 }
 
@@ -171,6 +178,7 @@ public protocol WindowServerBridge: Sendable {
     var isFullModeAvailable: Bool { get }
     func managedSpaces() -> ManagedSpacesSnapshot?
     func allSpaceWindowRows(spaces: ManagedSpacesSnapshot) -> [WindowServerWindowRow]?
+    func windowRow(for windowID: CGWindowID) -> WindowServerWindowRow?
     func spaces(for windowID: CGWindowID) -> [UInt64]?
     func windowID(for element: AXUIElement) -> CGWindowID?
     func resolveMissingAXElements(
@@ -191,6 +199,8 @@ public final class PublicFallbackWindowServerBridge: WindowServerBridge {
     public func managedSpaces() -> ManagedSpacesSnapshot? { nil }
 
     public func allSpaceWindowRows(spaces: ManagedSpacesSnapshot) -> [WindowServerWindowRow]? { nil }
+
+    public func windowRow(for windowID: CGWindowID) -> WindowServerWindowRow? { nil }
 
     public func spaces(for windowID: CGWindowID) -> [UInt64]? { nil }
 

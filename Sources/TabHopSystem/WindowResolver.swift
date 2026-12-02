@@ -25,7 +25,9 @@ struct AppResolutionResult: @unchecked Sendable {
     let focusedID: WindowID?
     let apiDisabled: Bool
     let appUnresponsive: Bool
-    let didCompleteCleanSweep: Bool
+    /// Populated for background probe passes emitted by `ProbeScheduler`.
+    let probeOutcome: ProbeStopOutcome?
+    let probeNextCursor: UInt64?
     /// When `true`, only `probedWindowIDs` were evaluated by `ProbeScheduler`; already-resolved
     /// windows of the same PID that were not probed are preserved during merge.
     let isIncrementalProbe: Bool
@@ -203,8 +205,7 @@ final class WindowResolver: Sendable {
         }
 
         let observedWSWindowIDs = Set(wsRows.map { WindowID(UInt64($0.windowID)) })
-        // Fast pass never performs remote-token probing, so didCompleteCleanSweep is false
-        // whenever there are unresolved candidates.
+        // Fast pass never performs remote-token probing.
         return AppResolutionResult(
             pid: app.pid,
             resolvedWindows: resolvedWindows,
@@ -214,7 +215,8 @@ final class WindowResolver: Sendable {
             focusedID: focusedWindowID,
             apiDisabled: apiDisabled,
             appUnresponsive: appUnresponsive,
-            didCompleteCleanSweep: false,
+            probeOutcome: nil,
+            probeNextCursor: nil,
             isIncrementalProbe: false,
             probedWindowIDs: []
         )
@@ -279,7 +281,11 @@ final class WindowResolver: Sendable {
         )
     }
 
-    func buildSingleWindowMetadata(for windowElement: AXUIElement, app: AppSnapshot) -> WindowMetadata? {
+    func buildSingleWindowMetadata(
+        for windowElement: AXUIElement,
+        app: AppSnapshot,
+        minimumWindowSize: Double = 60.0
+    ) -> WindowMetadata? {
         AXUtilities.setTimeout(windowElement)
 
         let role = AXUtilities.copyString(windowElement, attribute: kAXRoleAttribute)
@@ -294,13 +300,6 @@ final class WindowResolver: Sendable {
         let isMinimized = AXUtilities.copyBool(windowElement, attribute: kAXMinimizedAttribute) ?? false
 
         if bridge.isFullModeAvailable, let wid = bridge.windowID(for: windowElement) {
-            let windowID = registry.register(element: windowElement, pid: app.pid, windowNumber: wid)
-            let spaceLocation: WindowSpaceLocation
-            if let spaces = bridge.managedSpaces(), let sids = bridge.spaces(for: wid) {
-                spaceLocation = Self.mapSpaceClassification(spaces.classify(spaceIDs: sids))
-            } else {
-                spaceLocation = .currentDesktop
-            }
             let frame: WindowRect
             if isMinimized || app.isHidden {
                 frame = .zero
@@ -313,6 +312,35 @@ final class WindowResolver: Sendable {
                     width: Double(size.width),
                     height: Double(size.height)
                 )
+            }
+
+            // Item 8: Run AX event windows through the exact same WindowCandidateFilter as
+            // reconciliation so background native tabs and ordered-out surfaces never enter via events.
+            if let wsRow = bridge.windowRow(for: wid) {
+                let candidate = WindowCandidateInput(
+                    windowID: wsRow.windowID,
+                    pid: wsRow.pid,
+                    level: wsRow.level,
+                    parentWindowID: wsRow.parentWindowID,
+                    isDocumentSurface: wsRow.isDocumentSurface,
+                    isOrderedIn: wsRow.isOrderedIn,
+                    isMinimizedTag: wsRow.isMinimizedTag || isMinimized,
+                    isHiddenAppTag: wsRow.isHiddenAppTag,
+                    hasManagedDocumentTag: wsRow.hasManagedDocumentTag,
+                    appIsHidden: app.isHidden,
+                    bounds: (frame == .zero) ? nil : frame
+                )
+                guard WindowCandidateFilter.shouldInclude(candidate, minimumWindowSize: minimumWindowSize) else {
+                    return nil
+                }
+            }
+
+            let windowID = registry.register(element: windowElement, pid: app.pid, windowNumber: wid)
+            let spaceLocation: WindowSpaceLocation
+            if let spaces = bridge.managedSpaces(), let sids = bridge.spaces(for: wid) {
+                spaceLocation = Self.mapSpaceClassification(spaces.classify(spaceIDs: sids))
+            } else {
+                spaceLocation = .currentDesktop
             }
             let isFullscreen: Bool
             if case .fullscreen = spaceLocation { isFullscreen = true } else { isFullscreen = false }

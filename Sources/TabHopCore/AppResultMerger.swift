@@ -38,10 +38,10 @@ public struct AppResultMergeInput: Equatable, Sendable {
     public let bundleIdentifier: String?
     public let appName: String
     public let appIsHidden: Bool
+    public let isAppExcluded: Bool
     public let resolvedWindows: [WindowMetadata]
     public let unresolvedCandidates: [UnresolvedWindowCandidate]
     public let priorRecords: [WindowID: WindowMetadata]
-    public let didCompleteCleanSweep: Bool
     public let now: TimeInterval
 
     public init(
@@ -49,20 +49,20 @@ public struct AppResultMergeInput: Equatable, Sendable {
         bundleIdentifier: String?,
         appName: String,
         appIsHidden: Bool,
+        isAppExcluded: Bool = false,
         resolvedWindows: [WindowMetadata],
         unresolvedCandidates: [UnresolvedWindowCandidate],
         priorRecords: [WindowID: WindowMetadata],
-        didCompleteCleanSweep: Bool,
         now: TimeInterval
     ) {
         self.pid = pid
         self.bundleIdentifier = bundleIdentifier
         self.appName = appName
         self.appIsHidden = appIsHidden
+        self.isAppExcluded = isAppExcluded
         self.resolvedWindows = resolvedWindows
         self.unresolvedCandidates = unresolvedCandidates
         self.priorRecords = priorRecords
-        self.didCompleteCleanSweep = didCompleteCleanSweep
         self.now = now
     }
 }
@@ -79,11 +79,11 @@ public struct AppResultMergeOutput: Equatable, Sendable {
 }
 
 /// Pure decision function that merges an app's AX-resolved windows and unresolved WindowServer
-/// candidates against prior store records and `ProvisionalWindowTracker`.
+/// candidates against prior store records and `ProbeCoverageTracker`.
 public enum AppResultMerger {
     public static func merge(
         _ input: AppResultMergeInput,
-        tracker: inout ProvisionalWindowTracker
+        tracker: inout ProbeCoverageTracker
     ) -> AppResultMergeOutput {
         var finalWindows = input.resolvedWindows
         var probeWindowIDs = Set<WindowID>()
@@ -92,13 +92,18 @@ public enum AppResultMerger {
             tracker.markResolved(meta.id)
         }
 
+        // Item 6: Excluded apps are never probed and never emit provisional entries.
+        if input.isAppExcluded {
+            return AppResultMergeOutput(finalWindows: finalWindows, probeWindowIDs: [])
+        }
+
         for candidate in input.unresolvedCandidates {
             let existing = input.priorRecords[candidate.windowID]
             let hasConfirmedPrior = (existing != nil && existing?.isProvisional == false)
-            let decision = tracker.decideForUnresolved(
+            let decision = tracker.decideDisplayForUnresolved(
                 windowID: candidate.windowID,
                 hasConfirmedPriorRecord: hasConfirmedPrior,
-                didCompleteCleanSweep: input.didCompleteCleanSweep,
+                isMinimized: candidate.isMinimized,
                 now: input.now
             )
 

@@ -1,4 +1,16 @@
 import AppKit
+#if DEBUG
+import TabHopSystem
+#endif
+
+#if DEBUG
+if CommandLine.arguments.contains("--dump-windows") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    WindowDiagnostics.dumpCandidateWindows()
+    exit(0)
+}
+#endif
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {

@@ -500,138 +500,126 @@ final class MonitorReliabilityTests: XCTestCase {
         XCTAssertFalse(tracker.isFullModeActive)
     }
 
-    func testProvisionalTrackerExpiresGhostSurfacesWithoutFlashingOnReprobe() {
-        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 4, cooldownSeconds: 30.0)
-        let ghostID = WindowID(9001)
-        let confirmedID = WindowID(9002)
+    func testProbeCoverageResetsOnNewWindowContinuesAfterTimeoutAndIgnoresUnresponsive() {
+        var tracker = ProbeCoverageTracker(coverageLimit: 16_384, cooldownDurations: [30, 120, 600])
+        let pid: Int32 = 42
+        let winA = WindowID(1001)
+        let winB = WindowID(1002)
 
-        // First-seen unresolved window gets 4 clean probe passes as provisional, then enters cooldown.
-        for i in 1...4 {
-            XCTAssertEqual(
-                tracker.decideForUnresolved(
-                    windowID: ghostID,
-                    hasConfirmedPriorRecord: false,
-                    didCompleteCleanSweep: true,
-                    now: Double(i)
-                ),
-                .emitProvisionalAndContinueProbe
-            )
-        }
-        XCTAssertEqual(
-            tracker.decideForUnresolved(
-                windowID: ghostID,
-                hasConfirmedPriorRecord: false,
-                didCompleteCleanSweep: true,
-                now: 5.0
-            ),
-            .dropAsUnresolvable
+        // Register winA and advance partway (time-budget truncation).
+        XCTAssertEqual(tracker.registerPending(pid: pid, windowIDs: [winA], now: 1.0), [winA])
+        XCTAssertEqual(tracker.startCursor(forPID: pid), 0)
+
+        let cooled1 = tracker.recordProbeStep(
+            pid: pid,
+            resolvedIDs: [],
+            stillUnresolvedIDs: [winA],
+            nextCursor: 4_000,
+            outcome: .timeBudgetReached,
+            now: 1.2
         )
-        XCTAssertTrue(tracker.activeExhaustedIDs(at: 10.0).contains(ghostID))
-        XCTAssertTrue(tracker.previouslyFailedIDs.contains(ghostID))
+        XCTAssertTrue(cooled1.isEmpty)
+        XCTAssertEqual(tracker.startCursor(forPID: pid), 4_000)
+        XCTAssertEqual(tracker.appStates[pid]?.coveredUpperBound, 4_000)
 
-        // While inside cooldown window (5.0 ..< 35.0), reconcile skips the ghost surface.
-        XCTAssertEqual(
-            tracker.decideForUnresolved(
-                windowID: ghostID,
-                hasConfirmedPriorRecord: false,
-                didCompleteCleanSweep: true,
-                now: 20.0
-            ),
-            .dropAsUnresolvable
+        // Unresponsive / apiDisabled stop must NOT advance cursor or coverage and must NOT enter cooldown.
+        let cooled2 = tracker.recordProbeStep(
+            pid: pid,
+            resolvedIDs: [],
+            stillUnresolvedIDs: [winA],
+            nextCursor: 9_999,
+            outcome: .appUnresponsive,
+            now: 2.0
         )
+        XCTAssertTrue(cooled2.isEmpty)
+        XCTAssertEqual(tracker.startCursor(forPID: pid), 4_000)
+        XCTAssertEqual(tracker.appStates[pid]?.coveredUpperBound, 4_000)
+        XCTAssertFalse(tracker.isInCooldown(winA, at: 2.0))
 
-        // Once cooldown expires (>= 35.0), re-probing runs SILENTLY without flashing the ghost entry!
-        XCTAssertFalse(tracker.activeExhaustedIDs(at: 35.0).contains(ghostID))
-        XCTAssertEqual(
-            tracker.decideForUnresolved(
-                windowID: ghostID,
-                hasConfirmedPriorRecord: false,
-                didCompleteCleanSweep: true,
-                now: 35.0
-            ),
-            .suppressDisplayAndContinueProbe
+        let cooled3 = tracker.recordProbeStep(
+            pid: pid,
+            resolvedIDs: [],
+            stillUnresolvedIDs: [winA],
+            nextCursor: 16_384,
+            outcome: .apiDisabled,
+            now: 3.0
         )
-        // After 1 silent re-probe pass fails, it returns directly to cooldown.
-        XCTAssertEqual(
-            tracker.decideForUnresolved(
-                windowID: ghostID,
-                hasConfirmedPriorRecord: false,
-                didCompleteCleanSweep: true,
-                now: 36.0
-            ),
-            .dropAsUnresolvable
+        XCTAssertTrue(cooled3.isEmpty)
+        XCTAssertEqual(tracker.startCursor(forPID: pid), 4_000)
+
+        // When a brand-new window winB joins pending set, cursor & coverage reset to 0.
+        XCTAssertEqual(tracker.registerPending(pid: pid, windowIDs: [winA, winB], now: 4.0), [winA, winB])
+        XCTAssertEqual(tracker.startCursor(forPID: pid), 0)
+        XCTAssertEqual(tracker.appStates[pid]?.coveredUpperBound, 0)
+
+        // Continuing across multiple truncated/completed spans until reaching coverageLimit (16_384).
+        _ = tracker.recordProbeStep(pid: pid, resolvedIDs: [], stillUnresolvedIDs: [winA, winB], nextCursor: 6_000, outcome: .timeBudgetReached, now: 5.0)
+        _ = tracker.recordProbeStep(pid: pid, resolvedIDs: [winA], stillUnresolvedIDs: [winB], nextCursor: 12_000, outcome: .spanCompleted, now: 6.0)
+        XCTAssertFalse(tracker.isInCooldown(winA, at: 6.0))
+        XCTAssertFalse(tracker.isInCooldown(winB, at: 6.0))
+
+        // Reaching coverageLimit puts only remaining winB into level-0 cooldown (30s).
+        let cooledFinal = tracker.recordProbeStep(
+            pid: pid,
+            resolvedIDs: [],
+            stillUnresolvedIDs: [winB],
+            nextCursor: 16_384,
+            outcome: .spanCompleted,
+            now: 10.0
         )
-        XCTAssertTrue(tracker.activeExhaustedIDs(at: 40.0).contains(ghostID))
-
-        // Clearing cooldowns on Space switch also re-probes SILENTLY (never flashes ghost entry!).
-        tracker.clearExhaustedCooldowns()
-        XCTAssertFalse(tracker.activeExhaustedIDs(at: 40.0).contains(ghostID))
-        XCTAssertTrue(tracker.previouslyFailedIDs.contains(ghostID))
-        XCTAssertEqual(
-            tracker.decideForUnresolved(
-                windowID: ghostID,
-                hasConfirmedPriorRecord: false,
-                didCompleteCleanSweep: true,
-                now: 40.0
-            ),
-            .suppressDisplayAndContinueProbe
-        )
-
-        // A previously AX-confirmed window is retained across transient unresolved passes.
-        for i in 1...6 {
-            XCTAssertEqual(
-                tracker.decideForUnresolved(
-                    windowID: confirmedID,
-                    hasConfirmedPriorRecord: true,
-                    didCompleteCleanSweep: true,
-                    now: Double(50 + i)
-                ),
-                .retainConfirmedRecord
-            )
-        }
-
-        // If AX later confirms ghostID, it clears previouslyFailedIDs cleanly.
-        tracker.markResolved(ghostID)
-        XCTAssertFalse(tracker.previouslyFailedIDs.contains(ghostID))
-        XCTAssertFalse(tracker.activeExhaustedIDs(at: 60.0).contains(ghostID))
-
-        // Pruning vanished windows cleans up closed IDs (including previouslyFailedIDs).
-        let closedGhost = WindowID(9003)
-        for i in 1...5 {
-            _ = tracker.decideForUnresolved(
-                windowID: closedGhost,
-                hasConfirmedPriorRecord: false,
-                didCompleteCleanSweep: true,
-                now: Double(70 + i)
-            )
-        }
-        XCTAssertTrue(tracker.previouslyFailedIDs.contains(closedGhost))
-        tracker.pruneVanished(keeping: [confirmedID])
-        XCTAssertFalse(tracker.activeExhaustedIDs(at: 80.0).contains(closedGhost))
-        XCTAssertFalse(tracker.previouslyFailedIDs.contains(closedGhost))
+        XCTAssertEqual(cooledFinal, [winB])
+        XCTAssertEqual(tracker.cooldowns[winB], ProbeCooldownState(level: 0, until: 40.0))
+        XCTAssertTrue(tracker.previouslyFailedIDs.contains(winB))
+        XCTAssertNil(tracker.appStates[pid])
     }
 
-    func testUnresponsiveOrTimeTruncatedProbePassesNeverBlacklistWindow() {
-        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 4, cooldownSeconds: 30.0)
-        let bootingWindowID = WindowID(9100)
+    func testProbeCooldownEscalationRelaxationAndRecovery() {
+        var tracker = ProbeCoverageTracker(coverageLimit: 1_024, cooldownDurations: [30, 120, 600])
+        let pid: Int32 = 88
+        let ghost = WindowID(8801)
 
-        // Simulate a frozen / slow-booting / time-truncated app across 10 consecutive passes.
-        for i in 1...10 {
-            let decision = tracker.decideForUnresolved(
-                windowID: bootingWindowID,
-                hasConfirmedPriorRecord: false,
-                didCompleteCleanSweep: false,
-                now: Double(i)
-            )
-            XCTAssertEqual(decision, .emitProvisionalAndContinueProbe)
-            XCTAssertEqual(tracker.provisionalPassCounts[bootingWindowID] ?? 0, 0)
-            XCTAssertFalse(tracker.activeExhaustedIDs(at: Double(i)).contains(bootingWindowID))
-            XCTAssertFalse(tracker.previouslyFailedIDs.contains(bootingWindowID))
-        }
+        // Cycle 1 -> level 0 (30s): until = 10 + 30 = 40
+        _ = tracker.registerPending(pid: pid, windowIDs: [ghost], now: 10.0)
+        _ = tracker.recordProbeStep(pid: pid, resolvedIDs: [], stillUnresolvedIDs: [ghost], nextCursor: 1_024, outcome: .spanCompleted, now: 10.0)
+        XCTAssertEqual(tracker.cooldowns[ghost], ProbeCooldownState(level: 0, until: 40.0))
 
-        // Once the app recovers and AX resolves the window, markResolved clears everything cleanly.
-        tracker.markResolved(bootingWindowID)
-        XCTAssertTrue(tracker.activeExhaustedIDs(at: 11.0).isEmpty)
+        // Space switch at level 0 keeps level 0 and does NOT clear remaining timer.
+        tracker.relaxCooldowns(at: 20.0)
+        XCTAssertEqual(tracker.cooldowns[ghost], ProbeCooldownState(level: 0, until: 40.0))
+        XCTAssertTrue(tracker.isInCooldown(ghost, at: 20.0))
+
+        // After level-0 cooldown expires (t=45): display is suppressed (no ghost flash), silent reprobe runs.
+        XCTAssertEqual(
+            tracker.decideDisplayForUnresolved(windowID: ghost, hasConfirmedPriorRecord: false, isMinimized: false, now: 45.0),
+            .suppressDisplayAndContinueProbe
+        )
+        // Cycle 2 fails -> escalates to level 1 (120s): until = 45 + 120 = 165
+        _ = tracker.registerPending(pid: pid, windowIDs: [ghost], now: 45.0)
+        _ = tracker.recordProbeStep(pid: pid, resolvedIDs: [], stillUnresolvedIDs: [ghost], nextCursor: 1_024, outcome: .spanCompleted, now: 45.0)
+        XCTAssertEqual(tracker.cooldowns[ghost], ProbeCooldownState(level: 1, until: 165.0))
+
+        // Cycle 3 fails at t=170 -> escalates to level 2 (600s cap): until = 170 + 600 = 770
+        _ = tracker.registerPending(pid: pid, windowIDs: [ghost], now: 170.0)
+        _ = tracker.recordProbeStep(pid: pid, resolvedIDs: [], stillUnresolvedIDs: [ghost], nextCursor: 1_024, outcome: .spanCompleted, now: 170.0)
+        XCTAssertEqual(tracker.cooldowns[ghost], ProbeCooldownState(level: 2, until: 770.0))
+
+        // Cycle 4 fails at t=800 -> stays capped at level 2 (600s): until = 1400
+        _ = tracker.registerPending(pid: pid, windowIDs: [ghost], now: 800.0)
+        _ = tracker.recordProbeStep(pid: pid, resolvedIDs: [], stillUnresolvedIDs: [ghost], nextCursor: 1_024, outcome: .spanCompleted, now: 800.0)
+        XCTAssertEqual(tracker.cooldowns[ghost], ProbeCooldownState(level: 2, until: 1400.0))
+
+        // Space switch at t=850 lowers level 2 -> 1 and caps remaining time to 850 + 120 = 970.
+        tracker.relaxCooldowns(at: 850.0)
+        XCTAssertEqual(tracker.cooldowns[ghost], ProbeCooldownState(level: 1, until: 970.0))
+
+        // Second Space switch at t=860 lowers level 1 -> 0 and caps remaining time to 860 + 30 = 890.
+        tracker.relaxCooldowns(at: 860.0)
+        XCTAssertEqual(tracker.cooldowns[ghost], ProbeCooldownState(level: 0, until: 890.0))
+
+        // Once AX resolves ghost, cooldown & failure history are cleared completely.
+        tracker.markResolved(ghost)
+        XCTAssertNil(tracker.cooldowns[ghost])
+        XCTAssertFalse(tracker.previouslyFailedIDs.contains(ghost))
     }
 
     func testReconcileCoalescerDropsDuplicateRequestsAndRunsAtMostOneFollowUp() {
@@ -767,11 +755,56 @@ final class WindowCandidateFilterTests: XCTestCase {
             )
         )
     }
+
+    func testRealMacOS2671SampledWindowServerRows() {
+        func fromSample(
+            wid: UInt32,
+            tags: UInt64,
+            attr: UInt64,
+            appIsHidden: Bool = false,
+            w: Double,
+            h: Double
+        ) -> WindowCandidateInput {
+            WindowCandidateInput(
+                windowID: wid,
+                pid: 100,
+                level: 0,
+                parentWindowID: 0,
+                isDocumentSurface: (tags & 0x1) != 0,
+                isOrderedIn: (attr & 0x2) != 0,
+                isMinimizedTag: (tags & (1 << 60)) != 0,
+                isHiddenAppTag: (tags & (1 << 39)) != 0,
+                hasManagedDocumentTag: (tags & 0x300000000000000) != 0,
+                appIsHidden: appIsHidden,
+                bounds: WindowRect(x: 0, y: 0, width: w, height: h)
+            )
+        }
+
+        // 1. Normal window on current desktop (Lark wid=631)
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(fromSample(wid: 631, tags: 0x0300000100082401, attr: 0x3, w: 1728, h: 1039), minimumWindowSize: 60))
+        // 2. Other desktop window (Chrome wid=92)
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(fromSample(wid: 92, tags: 0x0300000100082401, attr: 0x3, w: 1920, h: 1049), minimumWindowSize: 60))
+        // 3. Native fullscreen window (Antigravity wid=4487) & fullscreen titlebar overlay (wid=4489)
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(fromSample(wid: 4487, tags: 0x0300040100082401, attr: 0x3, w: 1728, h: 1084), minimumWindowSize: 60))
+        XCTAssertFalse(WindowCandidateFilter.shouldInclude(fromSample(wid: 4489, tags: 0x08040401400c2080, attr: 0x3, w: 1728, h: 32), minimumWindowSize: 60))
+        // 4. Minimized window (TextEdit wid=21577, identical tags on current & other desktop)
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(fromSample(wid: 21577, tags: 0x1300000100480001, attr: 0x1, w: 603, h: 505), minimumWindowSize: 60))
+        // 5. Cmd+H hidden app (Calculator wid=21579)
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(fromSample(wid: 21579, tags: 0x0000008100480001, attr: 0x1, appIsHidden: true, w: 230, h: 408), minimumWindowSize: 60))
+        // 6. Finder & Terminal active tab windows (wid=21606, wid=21611)
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(fromSample(wid: 21606, tags: 0x0300000100482001, attr: 0x3, w: 1712, h: 1055), minimumWindowSize: 60))
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(fromSample(wid: 21611, tags: 0x0300000100482001, attr: 0x3, w: 597, h: 421), minimumWindowSize: 60))
+        // 7. Music Cmd+W ordered-out background surface (wid=21589): must be REJECTED upfront (zero ghost probing)!
+        XCTAssertFalse(WindowCandidateFilter.shouldInclude(fromSample(wid: 21589, tags: 0x0300000100480001, attr: 0x1, w: 980, h: 600), minimumWindowSize: 60))
+        // 8. Inactive/closed dialog surfaces (Terminal wid=15969, Tailscale wid=213)
+        XCTAssertFalse(WindowCandidateFilter.shouldInclude(fromSample(wid: 15969, tags: 0x0000000100480001, attr: 0x0, w: 260, h: 234), minimumWindowSize: 60))
+        XCTAssertFalse(WindowCandidateFilter.shouldInclude(fromSample(wid: 213, tags: 0x0000000100480001, attr: 0x1, w: 600, h: 608), minimumWindowSize: 60))
+    }
 }
 
 final class AppResultMergerTests: XCTestCase {
     func testRetainsConfirmedPriorRecordAndUpdatesLiveState() {
-        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 4, cooldownSeconds: 30.0)
+        var tracker = ProbeCoverageTracker(coverageLimit: 1_024, cooldownDurations: [30, 120, 600])
         let confirmed = makeWindow(
             id: 500,
             pid: 42,
@@ -800,7 +833,6 @@ final class AppResultMergerTests: XCTestCase {
                 resolvedWindows: [],
                 unresolvedCandidates: [unresolved],
                 priorRecords: [WindowID(500): confirmed],
-                didCompleteCleanSweep: true,
                 now: 10.0
             ),
             tracker: &tracker
@@ -815,7 +847,7 @@ final class AppResultMergerTests: XCTestCase {
     }
 
     func testProvisionalLifecycleSuppressesPreviouslyFailedAndDropsDuringCooldown() {
-        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 2, cooldownSeconds: 30.0)
+        var tracker = ProbeCoverageTracker(coverageLimit: 1_024, cooldownDurations: [30, 120, 600])
         let candidate = UnresolvedWindowCandidate(
             windowID: WindowID(777),
             windowNumber: 777,
@@ -827,28 +859,36 @@ final class AppResultMergerTests: XCTestCase {
             hasWSRow: true
         )
 
-        // Passes 1..2: first-seen provisional is displayed and scheduled for probing.
-        for t in [1.0, 2.0] {
-            let out = AppResultMerger.merge(
-                AppResultMergeInput(
-                    pid: 55,
-                    bundleIdentifier: "com.example.app",
-                    appName: "Demo",
-                    appIsHidden: false,
-                    resolvedWindows: [],
-                    unresolvedCandidates: [candidate],
-                    priorRecords: [:],
-                    didCompleteCleanSweep: true,
-                    now: t
-                ),
-                tracker: &tracker
-            )
-            XCTAssertEqual(out.finalWindows.count, 1)
-            XCTAssertTrue(out.finalWindows[0].isProvisional)
-            XCTAssertEqual(out.probeWindowIDs, [WindowID(777)])
-        }
+        // First-seen provisional is displayed and scheduled for probing.
+        let first = AppResultMerger.merge(
+            AppResultMergeInput(
+                pid: 55,
+                bundleIdentifier: "com.example.app",
+                appName: "Demo",
+                appIsHidden: false,
+                resolvedWindows: [],
+                unresolvedCandidates: [candidate],
+                priorRecords: [:],
+                now: 1.0
+            ),
+            tracker: &tracker
+        )
+        XCTAssertEqual(first.finalWindows.count, 1)
+        XCTAssertTrue(first.finalWindows[0].isProvisional)
+        XCTAssertEqual(first.probeWindowIDs, [WindowID(777)])
 
-        // Pass 3: exhausted -> dropped from both finalWindows and probeWindowIDs (enters cooldown).
+        // Coverage completes without resolving -> enters cooldown.
+        _ = tracker.registerPending(pid: 55, windowIDs: [WindowID(777)], now: 1.0)
+        _ = tracker.recordProbeStep(
+            pid: 55,
+            resolvedIDs: [],
+            stillUnresolvedIDs: [WindowID(777)],
+            nextCursor: 1_024,
+            outcome: .spanCompleted,
+            now: 3.0
+        )
+
+        // During cooldown -> dropped from both finalWindows and probeWindowIDs.
         let dropped = AppResultMerger.merge(
             AppResultMergeInput(
                 pid: 55,
@@ -858,8 +898,7 @@ final class AppResultMergerTests: XCTestCase {
                 resolvedWindows: [],
                 unresolvedCandidates: [candidate],
                 priorRecords: [:],
-                didCompleteCleanSweep: true,
-                now: 3.0
+                now: 10.0
             ),
             tracker: &tracker
         )
@@ -877,7 +916,6 @@ final class AppResultMergerTests: XCTestCase {
                 resolvedWindows: [],
                 unresolvedCandidates: [candidate],
                 priorRecords: [:],
-                didCompleteCleanSweep: true,
                 now: 35.0
             ),
             tracker: &tracker
@@ -896,7 +934,6 @@ final class AppResultMergerTests: XCTestCase {
                 resolvedWindows: [resolvedMeta],
                 unresolvedCandidates: [],
                 priorRecords: [:],
-                didCompleteCleanSweep: true,
                 now: 36.0
             ),
             tracker: &tracker
@@ -904,5 +941,66 @@ final class AppResultMergerTests: XCTestCase {
         XCTAssertEqual(resolvedOut.finalWindows.map(\.title), ["Real Title"])
         XCTAssertTrue(resolvedOut.probeWindowIDs.isEmpty)
         XCTAssertFalse(tracker.previouslyFailedIDs.contains(WindowID(777)))
+    }
+
+    func testMinimizedWithoutAXHandleNeverEmitsProvisionalAndExcludedAppsSkipProbing() {
+        var tracker = ProbeCoverageTracker(coverageLimit: 1_024, cooldownDurations: [30, 120, 600])
+        let minCandidate = UnresolvedWindowCandidate(
+            windowID: WindowID(888),
+            windowNumber: 888,
+            spaceLocation: .otherDesktop(2),
+            isFullscreen: false,
+            isMinimized: true,
+            isAppHidden: false,
+            frame: WindowRect(x: 0, y: 0, width: 600, height: 400),
+            hasWSRow: true
+        )
+
+        // Item 6a: Minimized window without AX handle must NOT emit a provisional item (still probed).
+        let minOut = AppResultMerger.merge(
+            AppResultMergeInput(
+                pid: 66,
+                bundleIdentifier: "com.example.min",
+                appName: "MinApp",
+                appIsHidden: false,
+                isAppExcluded: false,
+                resolvedWindows: [],
+                unresolvedCandidates: [minCandidate],
+                priorRecords: [:],
+                now: 1.0
+            ),
+            tracker: &tracker
+        )
+        XCTAssertTrue(minOut.finalWindows.isEmpty)
+        XCTAssertEqual(minOut.probeWindowIDs, [WindowID(888)])
+
+        // Item 6b: Excluded app must NOT emit provisional items and must NOT be probed.
+        let excludedOut = AppResultMerger.merge(
+            AppResultMergeInput(
+                pid: 77,
+                bundleIdentifier: "com.example.excluded",
+                appName: "ExcludedApp",
+                appIsHidden: false,
+                isAppExcluded: true,
+                resolvedWindows: [],
+                unresolvedCandidates: [
+                    UnresolvedWindowCandidate(
+                        windowID: WindowID(999),
+                        windowNumber: 999,
+                        spaceLocation: .otherDesktop(2),
+                        isFullscreen: false,
+                        isMinimized: false,
+                        isAppHidden: false,
+                        frame: WindowRect(x: 0, y: 0, width: 600, height: 400),
+                        hasWSRow: true
+                    )
+                ],
+                priorRecords: [:],
+                now: 1.0
+            ),
+            tracker: &tracker
+        )
+        XCTAssertTrue(excludedOut.finalWindows.isEmpty)
+        XCTAssertTrue(excludedOut.probeWindowIDs.isEmpty)
     }
 }

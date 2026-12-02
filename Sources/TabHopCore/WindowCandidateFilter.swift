@@ -42,7 +42,17 @@ public struct WindowCandidateInput: Equatable, Sendable {
 }
 
 /// Single source of truth for filtering raw WindowServer window rows into candidate app windows.
-/// Used uniformly across full-mode reconciliation, single-app refreshes, and background probing.
+/// Used uniformly across full-mode reconciliation, single-app refreshes, background probing, and AX events.
+///
+/// Verified live on macOS 26.7.1 (Build 25G241):
+/// - All visible windows (current desktop, other desktops, and native fullscreen spaces) carry
+///   `isDocumentSurface == true` (tags bit 0) and `isOrderedIn == true` (attributes bit 1 = 0x2).
+/// - Minimized windows (current & other desktops) carry `isMinimizedTag == true` (tags bit 60).
+/// - Cmd+H hidden-app windows carry `isHiddenAppTag == true` (tags bit 39) and `appIsHidden == true`.
+/// - Closed/ordered-out background surfaces (e.g. Music after Cmd+W: `tags=0x0300000100480001`,
+///   `attr=0x1`) still have `hasManagedDocumentTag` (bits 56-57) set, so we intentionally do NOT
+///   accept windows solely because of `hasManagedDocumentTag` — rejecting ghost surfaces upfront.
+/// - Native macOS tabs (Finder / Terminal): only the active tab window has `isOrderedIn == true`.
 public enum WindowCandidateFilter {
     public static func shouldInclude(
         _ candidate: WindowCandidateInput,
@@ -59,7 +69,6 @@ public enum WindowCandidateFilter {
             candidate.isOrderedIn
             || candidate.isMinimizedTag
             || candidate.isHiddenAppTag
-            || candidate.hasManagedDocumentTag
             || candidate.appIsHidden
         guard isLiveOrMinimizedOrHidden else {
             return false
