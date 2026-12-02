@@ -40,6 +40,7 @@ private struct TabHopLogoMark: View {
 }
 
 private struct OnboardingView: View {
+    let isSuspectedStaleSignature: Bool
     let onOpenSettings: () -> Void
     let onLater: () -> Void
 
@@ -51,7 +52,7 @@ private struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("欢迎使用 TabHop")
                         .font(.title2.weight(.semibold))
-                    Text("按住 ⌥ 敲 Tab，在当前桌面的窗口间极速切换")
+                    Text("按住 ⌥ 敲 Tab，在各桌面的窗口间极速切换")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -60,18 +61,23 @@ private struct OnboardingView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("需要开启“辅助功能”权限")
+                Text(isSuspectedStaleSignature ? "检测到辅助功能权限可能已失效" : "需要开启“辅助功能”权限")
                     .font(.headline)
 
-                Text("TabHop 仅使用系统公开的辅助功能接口读取当前桌面窗口标题与切换窗口焦点，不需要屏幕录制权限。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(
+                    isSuspectedStaleSignature
+                        ? "系统仍显示 TabHop 已开启辅助功能，但实际接口持续返回权限不可用（常见于重新安装或版本更新后签名变化）。请先从列表中删除再重新添加。"
+                        : "TabHop 仅使用辅助功能权限读取窗口标题与切换窗口焦点，不需要屏幕录制权限。"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("1. 点击下方按钮打开“系统设置 → 隐私与安全性 → 辅助功能”")
-                    Text("2. 找到并开启 TabHop（若不在列表中，可点击 + 手动添加）")
-                    Text("3. 开启后本窗口会自动关闭，无需重启即可使用 ⌥Tab")
+                    Text("2. 若列表中尚未添加 TabHop，点击 + 添加并开启开关")
+                    Text("3. 若 TabHop 已在列表中但无法生效，请先选中 TabHop 点击 - 删除，再点击 + 重新添加")
+                    Text("4. 权限生效后本窗口会自动关闭，无需重启即可使用 ⌥Tab")
                 }
                 .font(.callout)
                 .padding(.top, 4)
@@ -82,7 +88,7 @@ private struct OnboardingView: View {
                     Circle()
                         .fill(Color.orange)
                         .frame(width: 8, height: 8)
-                    Text("等待授权中…")
+                    Text("等待授权生效…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -103,7 +109,7 @@ private struct OnboardingView: View {
             .padding(.top, 4)
         }
         .padding(24)
-        .frame(width: 440)
+        .frame(width: 470)
     }
 }
 
@@ -113,15 +119,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     var onOpenSettings: (() -> Void)?
     var onClose: (() -> Void)?
 
-    func show() {
-        if let window {
-            window.center()
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate()
-            return
-        }
-
+    func show(isSuspectedStaleSignature: Bool = false) {
         let contentView = OnboardingView(
+            isSuspectedStaleSignature: isSuspectedStaleSignature,
             onOpenSettings: { [weak self] in
                 self?.onOpenSettings?()
             },
@@ -129,6 +129,14 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
                 self?.close()
             }
         )
+
+        if let window {
+            window.contentViewController = NSHostingController(rootView: contentView)
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
 
         let hosting = NSHostingController(rootView: contentView)
         let win = NSWindow(contentViewController: hosting)

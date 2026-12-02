@@ -380,3 +380,64 @@ public struct ReconcileCoalescer: Equatable, Sendable {
         state = .idle
     }
 }
+
+/// Detects the macOS TCC "stale signature" state where `AXIsProcessTrusted()` still reports `true`
+/// (e.g. after upgrading or re-signing the app bundle), yet real Accessibility calls consistently
+/// fail with `.apiDisabled` across multiple target apps.
+///
+/// Threshold: at least `minimumConsecutiveFailures` (default 3) consecutive `.apiDisabled` errors
+/// spanning at least `minimumDistinctPIDs` (default 2) distinct application PIDs before entering
+/// `isSuspectedStale`, avoiding false positives from a single misbehaving app.
+public struct AccessibilityPermissionHealthTracker: Equatable, Sendable {
+    public let minimumConsecutiveFailures: Int
+    public let minimumDistinctPIDs: Int
+    public private(set) var consecutiveAPIDisabledCount: Int = 0
+    public private(set) var affectedPIDs: Set<Int32> = []
+    public private(set) var isSuspectedStale: Bool = false
+
+    public init(
+        minimumConsecutiveFailures: Int = 3,
+        minimumDistinctPIDs: Int = 2
+    ) {
+        self.minimumConsecutiveFailures = max(1, minimumConsecutiveFailures)
+        self.minimumDistinctPIDs = max(1, minimumDistinctPIDs)
+    }
+
+    /// Records an `.apiDisabled` error returned while interacting with `pid`.
+    /// Returns `true` if `isSuspectedStale` transitioned from `false` to `true`.
+    @discardableResult
+    public mutating func recordAPIDisabled(pid: Int32) -> Bool {
+        consecutiveAPIDisabledCount += 1
+        if pid > 0 {
+            affectedPIDs.insert(pid)
+        }
+        if !isSuspectedStale
+            && consecutiveAPIDisabledCount >= minimumConsecutiveFailures
+            && affectedPIDs.count >= minimumDistinctPIDs
+        {
+            isSuspectedStale = true
+            return true
+        }
+        return false
+    }
+
+    /// Records a healthy Accessibility call (any real AX call that did not return `.apiDisabled`).
+    /// Clears the failure streak and exits `isSuspectedStale` if previously set.
+    /// Returns `true` if `isSuspectedStale` transitioned from `true` to `false`.
+    @discardableResult
+    public mutating func recordHealthyAXCall() -> Bool {
+        consecutiveAPIDisabledCount = 0
+        affectedPIDs.removeAll()
+        if isSuspectedStale {
+            isSuspectedStale = false
+            return true
+        }
+        return false
+    }
+
+    public mutating func reset() {
+        consecutiveAPIDisabledCount = 0
+        affectedPIDs.removeAll()
+        isSuspectedStale = false
+    }
+}

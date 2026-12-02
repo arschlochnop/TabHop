@@ -47,7 +47,8 @@ public final class WindowActivator: @unchecked Sendable {
 
     public func activate(
         item: WindowItem,
-        onAccessibilityDisabled: (@Sendable () -> Void)? = nil,
+        onAccessibilityDisabled: (@Sendable (pid_t) -> Void)? = nil,
+        onAccessibilityHealthy: (@Sendable () -> Void)? = nil,
         onActivationFailed: (@Sendable () -> Void)? = nil,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
@@ -77,9 +78,12 @@ public final class WindowActivator: @unchecked Sendable {
                     detectedMinimized = true
                     let err = AXUtilities.setBool(windowElement, attribute: kAXMinimizedAttribute, value: false)
                     if err == .apiDisabled {
-                        onAccessibilityDisabled?()
+                        onAccessibilityDisabled?(pid)
                         completion?(false)
                         return
+                    }
+                    if err == .success {
+                        onAccessibilityHealthy?()
                     }
                 }
             }
@@ -98,7 +102,8 @@ public final class WindowActivator: @unchecked Sendable {
                 return Self.performPublicFallbackFocus(
                     pid: pid,
                     windowElement: capturedWindowElement,
-                    onAccessibilityDisabled: onAccessibilityDisabled
+                    onAccessibilityDisabled: onAccessibilityDisabled,
+                    onAccessibilityHealthy: onAccessibilityHealthy
                 )
             }
 
@@ -112,6 +117,7 @@ public final class WindowActivator: @unchecked Sendable {
                     windowElement: capturedWindowElement,
                     isCrossSpace: isCrossSpace,
                     onAccessibilityDisabled: onAccessibilityDisabled,
+                    onAccessibilityHealthy: onAccessibilityHealthy,
                     onActivationFailed: onActivationFailed
                 )
             }
@@ -147,7 +153,8 @@ public final class WindowActivator: @unchecked Sendable {
         windowNumber: CGWindowID?,
         windowElement: AXUIElement?,
         isCrossSpace: Bool,
-        onAccessibilityDisabled: (@Sendable () -> Void)?,
+        onAccessibilityDisabled: (@Sendable (pid_t) -> Void)?,
+        onAccessibilityHealthy: (@Sendable () -> Void)?,
         onActivationFailed: (@Sendable () -> Void)?
     ) {
         nonisolated(unsafe) let capturedElement = windowElement
@@ -166,6 +173,7 @@ public final class WindowActivator: @unchecked Sendable {
                     windowElement: capturedElement,
                     allowRetry: true,
                     onAccessibilityDisabled: onAccessibilityDisabled,
+                    onAccessibilityHealthy: onAccessibilityHealthy,
                     onActivationFailed: onActivationFailed
                 )
             }
@@ -192,6 +200,7 @@ public final class WindowActivator: @unchecked Sendable {
                     windowElement: capturedElement,
                     allowRetry: true,
                     onAccessibilityDisabled: onAccessibilityDisabled,
+                    onAccessibilityHealthy: onAccessibilityHealthy,
                     onActivationFailed: onActivationFailed
                 )
             }
@@ -207,6 +216,7 @@ public final class WindowActivator: @unchecked Sendable {
                 windowElement: capturedElement,
                 allowRetry: true,
                 onAccessibilityDisabled: onAccessibilityDisabled,
+                onAccessibilityHealthy: onAccessibilityHealthy,
                 onActivationFailed: onActivationFailed
             )
         }
@@ -235,7 +245,8 @@ public final class WindowActivator: @unchecked Sendable {
         windowNumber: CGWindowID?,
         windowElement: AXUIElement?,
         allowRetry: Bool,
-        onAccessibilityDisabled: (@Sendable () -> Void)?,
+        onAccessibilityDisabled: (@Sendable (pid_t) -> Void)?,
+        onAccessibilityHealthy: (@Sendable () -> Void)?,
         onActivationFailed: (@Sendable () -> Void)?
     ) {
         guard isCurrentGeneration(generation) else { return }
@@ -246,7 +257,8 @@ public final class WindowActivator: @unchecked Sendable {
                 _ = Self.performPublicFallbackFocus(
                     pid: pid,
                     windowElement: windowElement,
-                    onAccessibilityDisabled: onAccessibilityDisabled
+                    onAccessibilityDisabled: onAccessibilityDisabled,
+                    onAccessibilityHealthy: onAccessibilityHealthy
                 )
                 nonisolated(unsafe) let capturedElement = windowElement
                 scheduleVerificationWorkItem(generation: generation, delay: Self.sameSpaceVerifyDelay) { [weak self] in
@@ -257,6 +269,7 @@ public final class WindowActivator: @unchecked Sendable {
                         windowElement: capturedElement,
                         allowRetry: false,
                         onAccessibilityDisabled: onAccessibilityDisabled,
+                        onAccessibilityHealthy: onAccessibilityHealthy,
                         onActivationFailed: onActivationFailed
                     )
                 }
@@ -268,6 +281,7 @@ public final class WindowActivator: @unchecked Sendable {
 
         // Frontmost app matches; now verify the target window itself is focused.
         if isTargetWindowFocused(pid: pid, windowNumber: windowNumber, windowElement: windowElement) {
+            onAccessibilityHealthy?()
             return
         }
 
@@ -278,8 +292,11 @@ public final class WindowActivator: @unchecked Sendable {
                 _ = AXUtilities.setBool(windowElement, attribute: kAXMainAttribute, value: true)
                 let raiseErr = AXUtilities.performAction(windowElement, action: kAXRaiseAction)
                 if raiseErr == .apiDisabled {
-                    onAccessibilityDisabled?()
+                    onAccessibilityDisabled?(pid)
                     return
+                }
+                if raiseErr == .success {
+                    onAccessibilityHealthy?()
                 }
             } else if bridge.isFullModeAvailable, let wid = windowNumber, wid != 0 {
                 _ = bridge.focusWindow(pid: pid, windowID: wid, axElement: nil)
@@ -294,6 +311,7 @@ public final class WindowActivator: @unchecked Sendable {
                     windowElement: capturedElement,
                     allowRetry: false,
                     onAccessibilityDisabled: onAccessibilityDisabled,
+                    onAccessibilityHealthy: onAccessibilityHealthy,
                     onActivationFailed: onActivationFailed
                 )
             }
@@ -359,17 +377,21 @@ public final class WindowActivator: @unchecked Sendable {
     private static func performPublicFallbackFocus(
         pid: pid_t,
         windowElement: AXUIElement?,
-        onAccessibilityDisabled: (@Sendable () -> Void)?
+        onAccessibilityDisabled: (@Sendable (pid_t) -> Void)?,
+        onAccessibilityHealthy: (@Sendable () -> Void)?
     ) -> Bool {
         var raiseSuccess = false
         if let windowElement {
             AXUtilities.setTimeout(windowElement, seconds: 0.4)
             let raiseErr = AXUtilities.performAction(windowElement, action: kAXRaiseAction)
             if raiseErr == .apiDisabled {
-                onAccessibilityDisabled?()
+                onAccessibilityDisabled?(pid)
                 return false
             }
             raiseSuccess = (raiseErr == .success)
+            if raiseSuccess {
+                onAccessibilityHealthy?()
+            }
             _ = AXUtilities.setBool(windowElement, attribute: kAXMainAttribute, value: true)
         }
 

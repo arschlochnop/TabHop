@@ -10,6 +10,8 @@ final class SwitcherViewModel {
     var selectedIndex: Int = 0
     var maxColumns: Int = 1
     var panelSize: CGSize = CGSize(width: 180, height: 136)
+    var scrollOffsetY: CGFloat = 0
+    var sessionRevision: UInt64 = 0
     var iconProvider: (pid_t) -> NSImage? = { _ in nil }
     var onHoverIndex: ((Int) -> Void)?
     var onClickIndex: ((Int) -> Void)?
@@ -114,50 +116,33 @@ private struct WindowTileView: View {
 }
 
 enum SwitcherLayout {
-    static let tileWidth: CGFloat = 148
-    static let tileHeight: CGFloat = 104
-    static let spacing: CGFloat = 10
-    static let padding: CGFloat = 16
+    static let tileWidth: CGFloat = SwitcherGridGeometry.tileWidth
+    static let tileHeight: CGFloat = SwitcherGridGeometry.tileHeight
+    static let spacing: CGFloat = SwitcherGridGeometry.spacing
+    static let padding: CGFloat = SwitcherGridGeometry.padding
 
     static func columns(forItemCount count: Int, screenVisibleWidth: CGFloat) -> Int {
-        guard count > 0 else { return 1 }
-        let usableWidth = max(tileWidth + padding * 2, screenVisibleWidth * 0.84)
-        let fitPerRow = max(1, Int((usableWidth - padding * 2 + spacing) / (tileWidth + spacing)))
-        return min(count, fitPerRow)
+        SwitcherGridGeometry.columns(forItemCount: count, screenVisibleWidth: screenVisibleWidth)
     }
 
     static func panelSize(forItemCount count: Int, columns: Int, maxHeight: CGFloat) -> CGSize {
-        let safeCols = max(1, columns)
-        let rows = max(1, Int(ceil(Double(count) / Double(safeCols))))
-        let width = CGFloat(safeCols) * tileWidth + CGFloat(max(0, safeCols - 1)) * spacing + padding * 2
-        let idealHeight = CGFloat(rows) * tileHeight + CGFloat(max(0, rows - 1)) * spacing + padding * 2
-        let clampedHeight = min(idealHeight, max(tileHeight + padding * 2, maxHeight))
-        return CGSize(width: width, height: clampedHeight)
+        SwitcherGridGeometry.panelSize(forItemCount: count, columns: columns, maxHeight: maxHeight)
     }
 
     static func tileIndex(
         atScreenPoint screenPoint: NSPoint,
         panelFrame: NSRect,
         itemCount: Int,
-        columns: Int
+        columns: Int,
+        scrollOffsetY: CGFloat = 0
     ) -> Int? {
-        guard itemCount > 0, columns > 0, panelFrame.contains(screenPoint) else { return nil }
-        let localX = screenPoint.x - panelFrame.minX - padding
-        let localYFromTop = panelFrame.maxY - screenPoint.y - padding
-        guard localX >= 0, localYFromTop >= 0 else { return nil }
-
-        let stepX = tileWidth + spacing
-        let stepY = tileHeight + spacing
-        let col = Int(localX / stepX)
-        let row = Int(localYFromTop / stepY)
-        guard col >= 0, col < columns, row >= 0 else { return nil }
-
-        let offsetX = localX - CGFloat(col) * stepX
-        let offsetY = localYFromTop - CGFloat(row) * stepY
-        guard offsetX <= tileWidth, offsetY <= tileHeight else { return nil }
-
-        let index = row * columns + col
-        return index < itemCount ? index : nil
+        SwitcherGridGeometry.tileIndex(
+            atScreenPoint: screenPoint,
+            panelFrame: panelFrame,
+            itemCount: itemCount,
+            columns: columns,
+            scrollOffsetY: scrollOffsetY
+        )
     }
 }
 
@@ -170,25 +155,39 @@ private struct SwitcherGridView: View {
             count: max(1, viewModel.maxColumns)
         )
 
-        ScrollView(.vertical, showsIndicators: false) {
-            LazyVGrid(columns: cols, alignment: .center, spacing: SwitcherLayout.spacing) {
-                ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
-                    WindowTileView(
-                        item: item,
-                        icon: viewModel.iconProvider(item.pid),
-                        isSelected: index == viewModel.selectedIndex
-                    )
-                    .onHover { isHovering in
-                        if isHovering {
-                            viewModel.onHoverIndex?(index)
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVGrid(columns: cols, alignment: .center, spacing: SwitcherLayout.spacing) {
+                    ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
+                        WindowTileView(
+                            item: item,
+                            icon: viewModel.iconProvider(item.pid),
+                            isSelected: index == viewModel.selectedIndex
+                        )
+                        .id(item.id)
+                        .onHover { isHovering in
+                            if isHovering {
+                                viewModel.onHoverIndex?(index)
+                            }
+                        }
+                        .onTapGesture {
+                            viewModel.onClickIndex?(index)
                         }
                     }
-                    .onTapGesture {
-                        viewModel.onClickIndex?(index)
-                    }
                 }
+                .padding(SwitcherLayout.padding)
             }
-            .padding(SwitcherLayout.padding)
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+            } action: { _, newOffset in
+                viewModel.scrollOffsetY = newOffset
+            }
+            .onChange(of: viewModel.selectedIndex) { _, newIndex in
+                scrollToSelected(proxy: proxy, index: newIndex)
+            }
+            .onChange(of: viewModel.sessionRevision) { _, _ in
+                scrollToSelected(proxy: proxy, index: viewModel.selectedIndex)
+            }
         }
         .frame(width: viewModel.panelSize.width, height: viewModel.panelSize.height)
         .background(VisualEffectBackground())
@@ -196,6 +195,11 @@ private struct SwitcherGridView: View {
             RoundedRectangle(cornerRadius: 16)
                 .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
         )
+    }
+
+    private func scrollToSelected(proxy: ScrollViewProxy, index: Int) {
+        guard viewModel.items.indices.contains(index) else { return }
+        proxy.scrollTo(viewModel.items[index].id)
     }
 }
 
@@ -259,6 +263,8 @@ final class SwitcherPanelController {
         #endif
         initialMouseLocation = NSEvent.mouseLocation
         hasMouseMovedSinceShow = false
+        viewModel.scrollOffsetY = 0
+        viewModel.sessionRevision &+= 1
         let targetScreen = screenUnderMouse() ?? NSScreen.main ?? NSScreen.screens.first
         applyLayout(items: items, selectedIndex: selectedIndex, on: targetScreen)
         panel.orderFrontRegardless()
@@ -290,7 +296,8 @@ final class SwitcherPanelController {
             atScreenPoint: screenPoint,
             panelFrame: panel.frame,
             itemCount: viewModel.items.count,
-            columns: viewModel.maxColumns
+            columns: viewModel.maxColumns,
+            scrollOffsetY: viewModel.scrollOffsetY
         ) {
             onHoverIndex?(index)
         }
@@ -330,7 +337,8 @@ final class SwitcherPanelController {
                     atScreenPoint: screenPoint,
                     panelFrame: self.panel.frame,
                     itemCount: self.viewModel.items.count,
-                    columns: self.viewModel.maxColumns
+                    columns: self.viewModel.maxColumns,
+                    scrollOffsetY: self.viewModel.scrollOffsetY
                 ) {
                     self.onClickIndex?(index)
                     return nil
@@ -370,6 +378,7 @@ final class SwitcherPanelController {
 
     func hide() {
         removeMouseMonitors()
+        viewModel.scrollOffsetY = 0
         panel.orderOut(nil)
     }
 

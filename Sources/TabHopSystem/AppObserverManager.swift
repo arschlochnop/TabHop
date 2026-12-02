@@ -57,7 +57,8 @@ final class AppObserverManager: @unchecked Sendable {
     private var isActive = false
 
     var onAXEvent: ((pid_t, AXUIElement, String) -> Void)?
-    var onAPIDisabled: (() -> Void)?
+    var onAPIDisabled: ((pid_t) -> Void)?
+    var onAXHealthy: (() -> Void)?
 
     init(workQueue: DispatchQueue) {
         self.workQueue = workQueue
@@ -91,7 +92,7 @@ final class AppObserverManager: @unchecked Sendable {
             var observerRef: AXObserver?
             let createErr = AXObserverCreate(pid, appObserverCallback, &observerRef)
             if createErr == .apiDisabled {
-                onAPIDisabled?()
+                onAPIDisabled?(pid)
                 return
             }
             guard createErr == .success, let observer = observerRef else {
@@ -135,13 +136,14 @@ final class AppObserverManager: @unchecked Sendable {
         }
 
         if sawAPIDisabled {
-            onAPIDisabled?()
+            onAPIDisabled?(pid)
             return
         }
 
         if anyCoreSucceeded && !sawTransientFailure {
             entry.isAppSubscribed = true
             cancelObserverRetry(pid: pid)
+            onAXHealthy?()
         } else {
             // Do NOT mark as subscribed when initial registration fails; retry with backoff.
             entry.isAppSubscribed = false

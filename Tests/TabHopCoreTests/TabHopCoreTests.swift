@@ -1068,3 +1068,201 @@ final class AppResultMergerTests: XCTestCase {
         XCTAssertTrue(excludedOut.probeWindowIDs.isEmpty)
     }
 }
+
+final class HotkeyRepeatStateTests: XCTestCase {
+    func testHoldToRepeatDelaysThenRepeatsAndCancelsCleanlyOnReleaseOrSessionEnd() {
+        var state = HotkeyRepeatState(initialDelay: 0.4, repeatInterval: 0.1)
+
+        // Pressing when session is inactive arms nothing.
+        XCTAssertEqual(
+            state.keyPressed(id: 1, isRepeatable: true, isSessionActive: false),
+            .none
+        )
+        XCTAssertNil(state.activeKeyID)
+
+        // Pressing repeatable key during active session schedules initial 0.4s delay.
+        XCTAssertEqual(
+            state.keyPressed(id: 1, isRepeatable: true, isSessionActive: true),
+            .scheduleInitial(delay: 0.4)
+        )
+        XCTAssertEqual(state.activeKeyID, 1)
+        XCTAssertFalse(state.isRepeating)
+
+        // First timer fire emits key 1 and switches to 0.1s repeat interval.
+        let firstFire = state.timerFired(isSessionActive: true)
+        XCTAssertEqual(firstFire.repeatKeyID, 1)
+        XCTAssertEqual(firstFire.nextSchedule, .scheduleRepeat(interval: 0.1))
+        XCTAssertTrue(state.isRepeating)
+
+        // Second timer fire continues repeating key 1.
+        let secondFire = state.timerFired(isSessionActive: true)
+        XCTAssertEqual(secondFire.repeatKeyID, 1)
+        XCTAssertEqual(secondFire.nextSchedule, .scheduleRepeat(interval: 0.1))
+
+        // Pressing another repeatable key (e.g. Shift+Tab or Right arrow) replaces active key & resets delay.
+        XCTAssertEqual(
+            state.keyPressed(id: 2, isRepeatable: true, isSessionActive: true),
+            .scheduleInitial(delay: 0.4)
+        )
+        // Releasing old key 1 does NOT cancel new active key 2.
+        XCTAssertEqual(state.keyReleased(id: 1), .none)
+        XCTAssertEqual(state.activeKeyID, 2)
+
+        // Releasing active key 2 cancels timer.
+        XCTAssertEqual(state.keyReleased(id: 2), .cancel)
+        XCTAssertNil(state.activeKeyID)
+        XCTAssertFalse(state.isRepeating)
+
+        // Pressing non-repeatable key (Escape) cancels active repeat.
+        XCTAssertEqual(
+            state.keyPressed(id: 1, isRepeatable: true, isSessionActive: true),
+            .scheduleInitial(delay: 0.4)
+        )
+        XCTAssertEqual(
+            state.keyPressed(id: 12, isRepeatable: false, isSessionActive: true),
+            .cancel
+        )
+        XCTAssertNil(state.activeKeyID)
+
+        // Ending session cancels any held repeat.
+        XCTAssertEqual(
+            state.keyPressed(id: 1, isRepeatable: true, isSessionActive: true),
+            .scheduleInitial(delay: 0.4)
+        )
+        XCTAssertEqual(state.endSession(), .cancel)
+        XCTAssertNil(state.activeKeyID)
+        XCTAssertEqual(state.endSession(), .none)
+    }
+}
+
+final class SwitcherGridGeometryTests: XCTestCase {
+    func testTileIndexAccountsForVerticalScrollOffset() {
+        let cols = 4
+        let itemCount = 24 // 6 rows
+        let panelSize = SwitcherGridGeometry.panelSize(forItemCount: itemCount, columns: cols, maxHeight: 300)
+        let panelFrame = CGRect(x: 100, y: 200, width: panelSize.width, height: panelSize.height)
+        let rowStep = SwitcherGridGeometry.tileHeight + SwitcherGridGeometry.spacing // 114
+        let colStep = SwitcherGridGeometry.tileWidth + SwitcherGridGeometry.spacing  // 158
+
+        // Screen point centered over the top-left visible tile slot (col 0, top visible row).
+        let topSlotPoint = CGPoint(
+            x: panelFrame.minX + SwitcherGridGeometry.padding + 20,
+            y: panelFrame.maxY - SwitcherGridGeometry.padding - 20
+        )
+
+        // At scrollOffsetY = 0, top-left slot is item 0.
+        XCTAssertEqual(
+            SwitcherGridGeometry.tileIndex(
+                atScreenPoint: topSlotPoint,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: 0
+            ),
+            0
+        )
+
+        // Scrolled down by 1 full row (114pt): same screen point hits row 1, col 0 -> index 4.
+        XCTAssertEqual(
+            SwitcherGridGeometry.tileIndex(
+                atScreenPoint: topSlotPoint,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: rowStep
+            ),
+            4
+        )
+
+        // Scrolled down by 3 full rows: col 2 in top visible slot hits row 3, col 2 -> index 14.
+        let topCol2Point = CGPoint(
+            x: panelFrame.minX + SwitcherGridGeometry.padding + 2 * colStep + 20,
+            y: panelFrame.maxY - SwitcherGridGeometry.padding - 20
+        )
+        XCTAssertEqual(
+            SwitcherGridGeometry.tileIndex(
+                atScreenPoint: topCol2Point,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: 3 * rowStep
+            ),
+            14
+        )
+
+        // Top padding when unscrolled returns nil.
+        let topPaddingPoint = CGPoint(
+            x: panelFrame.minX + SwitcherGridGeometry.padding + 20,
+            y: panelFrame.maxY - 6
+        )
+        XCTAssertNil(
+            SwitcherGridGeometry.tileIndex(
+                atScreenPoint: topPaddingPoint,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: 0
+            )
+        )
+
+        // Same point near top edge when scrolled down by 1 row hits peeking bottom edge of row 0.
+        XCTAssertEqual(
+            SwitcherGridGeometry.tileIndex(
+                atScreenPoint: topPaddingPoint,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: rowStep
+            ),
+            0
+        )
+
+        // Point outside itemCount returns nil.
+        XCTAssertNil(
+            SwitcherGridGeometry.tileIndex(
+                atScreenPoint: topSlotPoint,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: 6 * rowStep
+            )
+        )
+    }
+}
+
+final class AccessibilityPermissionHealthTrackerTests: XCTestCase {
+    func testRequiresThreeConsecutiveFailuresAcrossAtLeastTwoDistinctPIDs() {
+        var tracker = AccessibilityPermissionHealthTracker()
+
+        // 5 consecutive `.apiDisabled` from ONE misbehaving app must NOT trigger stale state.
+        for _ in 0..<5 {
+            XCTAssertFalse(tracker.recordAPIDisabled(pid: 1001))
+        }
+        XCTAssertFalse(tracker.isSuspectedStale)
+        XCTAssertEqual(tracker.affectedPIDs, [1001])
+
+        // A single healthy AX call resets streak and affected PIDs.
+        XCTAssertFalse(tracker.recordHealthyAXCall())
+        XCTAssertEqual(tracker.consecutiveAPIDisabledCount, 0)
+        XCTAssertTrue(tracker.affectedPIDs.isEmpty)
+
+        // 2 consecutive failures from 2 distinct PIDs is still below the 3-failure threshold.
+        XCTAssertFalse(tracker.recordAPIDisabled(pid: 1001))
+        XCTAssertFalse(tracker.recordAPIDisabled(pid: 2002))
+        XCTAssertFalse(tracker.isSuspectedStale)
+
+        // 3rd consecutive failure (with >= 2 distinct PIDs) transitions to suspected stale.
+        XCTAssertTrue(tracker.recordAPIDisabled(pid: 2002))
+        XCTAssertTrue(tracker.isSuspectedStale)
+
+        // Further failures do not re-trigger the transition.
+        XCTAssertFalse(tracker.recordAPIDisabled(pid: 3003))
+        XCTAssertTrue(tracker.isSuspectedStale)
+
+        // Healthy AX call clears suspected stale and returns true for recovery transition.
+        XCTAssertTrue(tracker.recordHealthyAXCall())
+        XCTAssertFalse(tracker.isSuspectedStale)
+        XCTAssertEqual(tracker.consecutiveAPIDisabledCount, 0)
+        XCTAssertTrue(tracker.affectedPIDs.isEmpty)
+    }
+}

@@ -43,6 +43,8 @@ public final class HotkeyController {
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
     private var modifierPollTimer: Timer?
+    private var repeatTimer: Timer?
+    private var repeatState = HotkeyRepeatState()
     private var isTrackingSession = false
 
     public init() {
@@ -167,6 +169,88 @@ public final class HotkeyController {
         }
         modifierPollTimer?.invalidate()
         modifierPollTimer = nil
+        applyRepeatSchedule(repeatState.endSession())
+    }
+
+    // MARK: - Hold-to-Repeat Support
+
+    private func cancelRepeatTimer() {
+        repeatTimer?.invalidate()
+        repeatTimer = nil
+    }
+
+    private func applyRepeatSchedule(_ schedule: HotkeyRepeatState.TimerSchedule) {
+        switch schedule {
+        case .none:
+            break
+        case .cancel:
+            cancelRepeatTimer()
+        case .scheduleInitial(let delay):
+            scheduleRepeatTimer(interval: delay)
+        case .scheduleRepeat(let interval):
+            scheduleRepeatTimer(interval: interval)
+        }
+    }
+
+    private func scheduleRepeatTimer(interval: TimeInterval) {
+        cancelRepeatTimer()
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleRepeatTimerFired()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        repeatTimer = timer
+    }
+
+    private func handleRepeatTimerFired() {
+        repeatTimer = nil
+        guard isTrackingSession else {
+            _ = repeatState.endSession()
+            return
+        }
+        if !arePrimaryModifiersCurrentlyHeld() {
+            triggerModifiersReleased()
+            return
+        }
+
+        let fire = repeatState.timerFired(isSessionActive: isTrackingSession)
+        if let rawID = fire.repeatKeyID, let id = HotKeyID(rawValue: rawID) {
+            dispatchAction(for: id)
+        }
+        if isTrackingSession {
+            applyRepeatSchedule(fire.nextSchedule)
+        } else {
+            _ = repeatState.endSession()
+        }
+    }
+
+    private func isRepeatable(_ id: HotKeyID) -> Bool {
+        switch id {
+        case .primaryForward, .primaryBackward, .sessionLeft, .sessionRight, .sessionUp, .sessionDown:
+            return true
+        case .sessionEscapeWithModifier, .sessionEscapeBare:
+            return false
+        }
+    }
+
+    private func dispatchAction(for id: HotKeyID) {
+        switch id {
+        case .primaryForward:
+            onAction?(.primaryForward)
+        case .primaryBackward:
+            onAction?(.primaryBackward)
+        case .sessionLeft:
+            onAction?(.moveBackward)
+        case .sessionRight:
+            onAction?(.moveForward)
+        case .sessionUp:
+            onAction?(.moveUp)
+        case .sessionDown:
+            onAction?(.moveDown)
+        case .sessionEscapeWithModifier, .sessionEscapeBare:
+            onAction?(.cancel)
+        }
     }
 
     // MARK: - Modifier Checks
@@ -215,17 +299,23 @@ public final class HotkeyController {
     // MARK: - Carbon Event Plumbing
 
     private func installEventHandler() {
-        var eventSpec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
+        var eventSpecs = [
+            EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)
+            ),
+            EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyReleased)
+            ),
+        ]
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         var handler: EventHandlerRef?
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
             carbonHotKeyHandler,
-            1,
-            &eventSpec,
+            eventSpecs.count,
+            &eventSpecs,
             refcon,
             &handler
         )
@@ -253,24 +343,20 @@ public final class HotkeyController {
         return ref
     }
 
-    fileprivate func handleCarbonHotKey(id rawID: UInt32) {
+    fileprivate func handleCarbonHotKeyPressed(id rawID: UInt32) {
         guard let id = HotKeyID(rawValue: rawID) else { return }
-        switch id {
-        case .primaryForward:
-            onAction?(.primaryForward)
-        case .primaryBackward:
-            onAction?(.primaryBackward)
-        case .sessionLeft:
-            onAction?(.moveBackward)
-        case .sessionRight:
-            onAction?(.moveForward)
-        case .sessionUp:
-            onAction?(.moveUp)
-        case .sessionDown:
-            onAction?(.moveDown)
-        case .sessionEscapeWithModifier, .sessionEscapeBare:
-            onAction?(.cancel)
-        }
+        dispatchAction(for: id)
+        let schedule = repeatState.keyPressed(
+            id: rawID,
+            isRepeatable: isRepeatable(id),
+            isSessionActive: isTrackingSession
+        )
+        applyRepeatSchedule(schedule)
+    }
+
+    fileprivate func handleCarbonHotKeyReleased(id rawID: UInt32) {
+        let schedule = repeatState.keyReleased(id: rawID)
+        applyRepeatSchedule(schedule)
     }
 
     private func carbonModifiers(from modifiers: ShortcutModifiers) -> UInt32 {
@@ -306,10 +392,15 @@ private func carbonHotKeyHandler(
         return status
     }
 
+    let eventKind = GetEventKind(event)
     let controller = Unmanaged<HotkeyController>.fromOpaque(userData).takeUnretainedValue()
     let capturedID = hotKeyID.id
     MainActor.assumeIsolated {
-        controller.handleCarbonHotKey(id: capturedID)
+        if eventKind == UInt32(kEventHotKeyPressed) {
+            controller.handleCarbonHotKeyPressed(id: capturedID)
+        } else if eventKind == UInt32(kEventHotKeyReleased) {
+            controller.handleCarbonHotKeyReleased(id: capturedID)
+        }
     }
     return noErr
 }

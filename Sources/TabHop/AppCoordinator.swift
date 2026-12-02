@@ -34,7 +34,10 @@ final class AppCoordinator {
         wireCallbacks()
 
         let trusted = permissionMonitor.refreshNow()
-        statusBarController.updatePermissionState(isTrusted: trusted)
+        statusBarController.updatePermissionState(
+            isTrusted: trusted,
+            isSuspectedStale: permissionMonitor.isSuspectedStaleSignature
+        )
         statusBarController.updateFullModeAvailability(isAvailable: windowMonitor.isFullModeAvailable)
         settingsController.viewModel.isFullModeAvailable = windowMonitor.isFullModeAvailable
 
@@ -141,10 +144,12 @@ final class AppCoordinator {
             }
         }
 
-        windowMonitor.onAccessibilityDisabled = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.permissionMonitor.refreshNow()
-            }
+        windowMonitor.onAccessibilityDisabled = { [weak self] pid in
+            self?.permissionMonitor.reportAPIDisabled(pid: pid)
+        }
+
+        windowMonitor.onAccessibilityHealthy = { [weak self] in
+            self?.permissionMonitor.reportHealthyAXCall()
         }
 
         windowMonitor.onFullModeAvailabilityChanged = { [weak self] isAvailable in
@@ -226,7 +231,10 @@ final class AppCoordinator {
     }
 
     private func handlePermissionChanged(isTrusted: Bool) {
-        statusBarController.updatePermissionState(isTrusted: isTrusted)
+        statusBarController.updatePermissionState(
+            isTrusted: isTrusted,
+            isSuspectedStale: permissionMonitor.isSuspectedStaleSignature
+        )
 
         if isTrusted {
             onboardingController.close()
@@ -247,7 +255,7 @@ final class AppCoordinator {
 
     private func showOnboarding() {
         permissionMonitor.setOnboardingMonitoringActive(true)
-        onboardingController.show()
+        onboardingController.show(isSuspectedStaleSignature: permissionMonitor.isSuspectedStaleSignature)
     }
 
     private func openSettingsWindow() {
@@ -397,10 +405,11 @@ final class AppCoordinator {
             windowMonitor.optimisticallyPromoteToFront(target.id)
             windowActivator.activate(
                 item: target,
-                onAccessibilityDisabled: { [weak self] in
-                    Task { @MainActor [weak self] in
-                        self?.permissionMonitor.refreshNow()
-                    }
+                onAccessibilityDisabled: { [weak self] pid in
+                    self?.permissionMonitor.reportAPIDisabled(pid: pid)
+                },
+                onAccessibilityHealthy: { [weak self] in
+                    self?.permissionMonitor.reportHealthyAXCall()
                 },
                 onActivationFailed: { [weak self] in
                     Task { @MainActor [weak self] in

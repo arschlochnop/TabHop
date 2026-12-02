@@ -88,7 +88,8 @@ public final class WindowMonitor: @unchecked Sendable {
     private let selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
 
     public var onWindowsChanged: (@Sendable ([WindowItem]) -> Void)?
-    public var onAccessibilityDisabled: (@Sendable () -> Void)?
+    public var onAccessibilityDisabled: (@Sendable (pid_t) -> Void)?
+    public var onAccessibilityHealthy: (@Sendable () -> Void)?
     public var onFullModeAvailabilityChanged: (@Sendable (Bool) -> Void)?
 
     public init(
@@ -147,8 +148,11 @@ public final class WindowMonitor: @unchecked Sendable {
         obsManager.onAXEvent = { [weak self] pid, element, notification in
             self?.handleAXEvent(pid: pid, element: element, notification: notification)
         }
-        obsManager.onAPIDisabled = { [weak self] in
-            self?.onAccessibilityDisabled?()
+        obsManager.onAPIDisabled = { [weak self] pid in
+            self?.onAccessibilityDisabled?(pid)
+        }
+        obsManager.onAXHealthy = { [weak self] in
+            self?.onAccessibilityHealthy?()
         }
 
         scheduler.onProbeCompleted = { [weak self] app, result in
@@ -884,7 +888,9 @@ public final class WindowMonitor: @unchecked Sendable {
         commitMode: AppResultCommitMode
     ) -> AppliedAppOutcome {
         if result.apiDisabled {
-            onAccessibilityDisabled?()
+            onAccessibilityDisabled?(result.pid)
+        } else if !result.appUnresponsive && (!result.resolvedWindows.isEmpty || result.focusedID != nil) {
+            onAccessibilityHealthy?()
         }
 
         // For asynchronous single-app paths (late results, probes, single-app refreshes),
@@ -1114,11 +1120,14 @@ public final class WindowMonitor: @unchecked Sendable {
             spaceSnapshot: spaceSnapshot,
             usedZIndices: &usedZIndices,
             zSortable: &zSortable,
-            onAPIDisabled: { [weak self] in self?.onAccessibilityDisabled?() },
+            onAPIDisabled: { [weak self] in self?.onAccessibilityDisabled?(app.pid) },
             subscribeWindow: { [weak self] pid, wid, el in
                 self?.observerManager.subscribeWindowNotifications(pid: pid, windowID: wid, element: el)
             }
         )
+        if !windows.isEmpty || focusedID != nil {
+            onAccessibilityHealthy?()
+        }
         store.reconcileAppWindows(pid: app.pid, windows: windows, focusedID: app.isActive ? focusedID : nil)
         if app.isActive {
             snapshotLock.withLock { $0.activeFocusedWindowID = focusedID }
@@ -1148,11 +1157,14 @@ public final class WindowMonitor: @unchecked Sendable {
                 spaceSnapshot: spaceSnapshot,
                 usedZIndices: &usedZIndices,
                 zSortable: &zSortable,
-                onAPIDisabled: { [weak self] in self?.onAccessibilityDisabled?() },
+                onAPIDisabled: { [weak self] in self?.onAccessibilityDisabled?(app.pid) },
                 subscribeWindow: { [weak self] pid, wid, el in
                     self?.observerManager.subscribeWindowNotifications(pid: pid, windowID: wid, element: el)
                 }
             )
+            if !windows.isEmpty || focusedID != nil {
+                onAccessibilityHealthy?()
+            }
             allMetadata.append(contentsOf: windows)
             if app.isActive, let focusedID {
                 activeFocusedID = focusedID
@@ -1224,18 +1236,22 @@ public final class WindowMonitor: @unchecked Sendable {
 
         let (focusErr, focusedElement) = AXUtilities.copyElement(appElement, attribute: kAXFocusedWindowAttribute)
         if focusErr == .apiDisabled {
-            onAccessibilityDisabled?()
+            onAccessibilityDisabled?(app.pid)
             return
         }
 
         let targetWindow: AXUIElement?
         if let focusedElement {
+            onAccessibilityHealthy?()
             targetWindow = focusedElement
         } else {
             let (mainErr, mainElement) = AXUtilities.copyElement(appElement, attribute: kAXMainWindowAttribute)
             if mainErr == .apiDisabled {
-                onAccessibilityDisabled?()
+                onAccessibilityDisabled?(app.pid)
                 return
+            }
+            if mainElement != nil {
+                onAccessibilityHealthy?()
             }
             targetWindow = mainElement
         }

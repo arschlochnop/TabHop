@@ -5,6 +5,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private var isPermissionTrusted = true
+    private var isSuspectedStalePermission = false
     private var isFullModeAvailable = true
     private var shortcutDisplayText = "⌥Tab"
 
@@ -37,8 +38,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         rebuildMenu()
     }
 
-    func updatePermissionState(isTrusted: Bool) {
+    func updatePermissionState(isTrusted: Bool, isSuspectedStale: Bool = false) {
         isPermissionTrusted = isTrusted
+        isSuspectedStalePermission = !isTrusted && isSuspectedStale
         if let button = statusItem.button {
             button.image = isTrusted
                 ? StatusBarIcon.makeNormalIcon()
@@ -50,7 +52,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func refreshToolTip() {
         if !isPermissionTrusted {
-            statusItem.button?.toolTip = "TabHop — 需要辅助功能权限"
+            statusItem.button?.toolTip = isSuspectedStalePermission
+                ? "TabHop — 辅助功能权限可能已失效，请重新添加"
+                : "TabHop — 需要辅助功能权限"
         } else if !isFullModeAvailable {
             statusItem.button?.toolTip = "TabHop — 当前系统上完整模式不可用"
         } else {
@@ -66,8 +70,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.removeAllItems()
 
         if !isPermissionTrusted {
+            let permissionTitle = isSuspectedStalePermission
+                ? "⚠ 辅助功能权限可能已失效（点击修复）"
+                : "⚠ 需要辅助功能权限（点击授权）"
             let permissionItem = NSMenuItem(
-                title: "⚠ 需要辅助功能权限（点击授权）",
+                title: permissionTitle,
                 action: #selector(handleOpenPermissions),
                 keyEquivalent: ""
             )
