@@ -21,7 +21,9 @@ jobs:
 
       - name: Verify private API symbol isolation
         run: |
-          if grep -rnE 'SLS[A-Z]|SLPS|CGS[A-Z]|_AXUIElement' Sources/ --exclude-dir=TabHopPrivateAPI | grep -vE 'CGSize|CGPoint|//'; then
+          if LC_ALL=C grep -rnE 'SLS[A-Z]|SLPS|CGS[A-Z]|_AXUIElement' Sources/ --exclude-dir=TabHopPrivateAPI \
+            | sed -E 's|//.*||' \
+            | LC_ALL=C grep -E 'SLS[A-Z]|SLPS|CGS[A-Z]|_AXUIElement'; then
             echo "Private API symbol leaked outside TabHopPrivateAPI!"
             exit 1
           fi
@@ -30,4 +32,5 @@ jobs:
         run: swift test
 
       - name: Build Universal release bundle
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: ./scripts/package.sh
