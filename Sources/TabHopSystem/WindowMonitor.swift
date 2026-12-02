@@ -70,6 +70,8 @@ public final class WindowMonitor: @unchecked Sendable {
     private let reconcileCoalescerLock = OSAllocatedUnfairLock(initialState: ReconcileCoalescer())
 
     private var store: WindowListStore
+    private var runningRegularAppsByPID: [pid_t: RunningRegularApp] = [:]
+    private var lastActivatedAtByPID: [pid_t: TimeInterval] = [:]
     private var probeTracker = ProbeCoverageTracker()
     private var fullModePassGeneration: UInt64 = 0
     private var activePass: ActivePassContext?
@@ -194,6 +196,30 @@ public final class WindowMonitor: @unchecked Sendable {
     /// Optimistically promotes the committed switch target so immediate rapid ⌥Tab presses
     /// reflect the newly chosen window before the async AX focus notification arrives.
     public func optimisticallyPromoteToFront(_ id: WindowID) {
+        if id.isAppEntryID {
+            let pid = Int32(bitPattern: UInt32(truncatingIfNeeded: id.rawValue))
+            snapshotLock.withLock { state in
+                state.activeFocusedWindowID = nil
+                state.focusVersion &+= 1
+            }
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                self.lastActivatedAtByPID[pid] = now
+                if let existing = self.runningRegularAppsByPID[pid] {
+                    self.runningRegularAppsByPID[pid] = RunningRegularApp(
+                        pid: existing.pid,
+                        bundleIdentifier: existing.bundleIdentifier,
+                        appName: existing.appName,
+                        isHidden: false,
+                        lastActivatedAt: now
+                    )
+                    self.publishSnapshot()
+                }
+            }
+            return
+        }
+
         snapshotLock.withLock { state in
             state.activeFocusedWindowID = id
             state.focusVersion &+= 1
@@ -297,6 +323,8 @@ public final class WindowMonitor: @unchecked Sendable {
             lastCGBoundsByWid.removeAll()
             observerManager.stopSync()
             registry.removeAll()
+            runningRegularAppsByPID.removeAll()
+            lastActivatedAtByPID.removeAll()
             store = WindowListStore(filterConfig: store.filterConfig)
         }
 
@@ -426,6 +454,15 @@ public final class WindowMonitor: @unchecked Sendable {
             self.workQueue.async { [weak self] in
                 guard let self else { return }
                 self.store.setAppHidden(pid: pid, isHidden: true)
+                if let existing = self.runningRegularAppsByPID[pid] {
+                    self.runningRegularAppsByPID[pid] = RunningRegularApp(
+                        pid: existing.pid,
+                        bundleIdentifier: existing.bundleIdentifier,
+                        appName: existing.appName,
+                        isHidden: true,
+                        lastActivatedAt: existing.lastActivatedAt
+                    )
+                }
                 self.publishSnapshot()
             }
         }
@@ -446,6 +483,7 @@ public final class WindowMonitor: @unchecked Sendable {
             self.workQueue.async { [weak self] in
                 guard let self else { return }
                 self.store.setAppHidden(pid: snapshot.pid, isHidden: false)
+                self.upsertRunningRegularApp(snapshot)
                 self.publishSnapshot()
                 self.refreshSingleAppAsync(snapshot)
             }
@@ -524,6 +562,8 @@ public final class WindowMonitor: @unchecked Sendable {
         isInitialSeed: Bool,
         onPassComplete: @escaping () -> Void
     ) {
+        syncRunningRegularApps(apps)
+
         if bridge.hasRequiredSymbols {
             if let spaces = bridge.managedSpaces(),
                let wsRows = bridge.allSpaceWindowRows(spaces: spaces)
@@ -1197,7 +1237,9 @@ public final class WindowMonitor: @unchecked Sendable {
     // MARK: - App Lifecycle Handlers
 
     private func handleApplicationLaunched(_ app: AppSnapshot) {
+        upsertRunningRegularApp(app, activatedAt: app.isActive ? CFAbsoluteTimeGetCurrent() : nil)
         observerManager.attachObserverIfNeeded(pid: app.pid)
+        publishSnapshot()
         refreshSingleAppAsync(app)
 
         workQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -1211,6 +1253,8 @@ public final class WindowMonitor: @unchecked Sendable {
         probeScheduler.cancel(pid: pid)
         observerManager.removeAppObserver(pid: pid)
         lastWSRowsByPID.removeValue(forKey: pid)
+        runningRegularAppsByPID.removeValue(forKey: pid)
+        lastActivatedAtByPID.removeValue(forKey: pid)
 
         let removedIDs = Set(registry.handles(forPID: pid).keys).union(
             store.allTrackedIDs.filter { store.record(for: $0)?.pid == pid }
@@ -1229,6 +1273,7 @@ public final class WindowMonitor: @unchecked Sendable {
     }
 
     private func handleApplicationActivated(_ app: AppSnapshot) {
+        upsertRunningRegularApp(app, activatedAt: CFAbsoluteTimeGetCurrent())
         observerManager.attachObserverIfNeeded(pid: app.pid)
 
         let appElement = AXUIElementCreateApplication(app.pid)
@@ -1275,11 +1320,12 @@ public final class WindowMonitor: @unchecked Sendable {
             return
         }
 
-        // Activated app has no standard focused window (e.g. Finder desktop wallpaper).
+        // Activated app has no standard focused window (e.g. Finder desktop wallpaper or windowless app).
         snapshotLock.withLock { state in
             state.activeFocusedWindowID = nil
             state.focusVersion &+= 1
         }
+        publishSnapshot()
         refreshSingleAppAsync(app)
     }
 
@@ -1406,6 +1452,12 @@ public final class WindowMonitor: @unchecked Sendable {
                     state.activeFocusedWindowID = nil
                     state.focusVersion &+= 1
                 }
+                // Apps like WeChat order out their last window on close without firing
+                // kAXUIElementDestroyedNotification; refresh immediately so the windowless app entry appears.
+                let hasTrackedWindows = store.allTrackedIDs.contains { store.record(for: $0)?.pid == pid }
+                if hasTrackedWindows {
+                    refreshSingleAppAsync(app)
+                }
                 return
             }
 
@@ -1501,8 +1553,53 @@ public final class WindowMonitor: @unchecked Sendable {
         )
     }
 
+    private func syncRunningRegularApps(_ apps: [AppSnapshot]) {
+        let now = CFAbsoluteTimeGetCurrent()
+        var livePIDs = Set<pid_t>()
+        livePIDs.reserveCapacity(apps.count)
+        var nextMap: [pid_t: RunningRegularApp] = [:]
+        nextMap.reserveCapacity(apps.count)
+
+        for app in apps where app.pid != selfPID {
+            livePIDs.insert(app.pid)
+            if app.isActive && lastActivatedAtByPID[app.pid] == nil {
+                lastActivatedAtByPID[app.pid] = now
+            }
+            nextMap[app.pid] = RunningRegularApp(
+                pid: app.pid,
+                bundleIdentifier: app.bundleIdentifier,
+                appName: app.localizedName,
+                isHidden: app.isHidden,
+                lastActivatedAt: lastActivatedAtByPID[app.pid]
+            )
+        }
+
+        runningRegularAppsByPID = nextMap
+        lastActivatedAtByPID = lastActivatedAtByPID.filter { livePIDs.contains($0.key) }
+    }
+
+    private func upsertRunningRegularApp(_ app: AppSnapshot, activatedAt: TimeInterval? = nil) {
+        guard app.pid != selfPID else { return }
+        if let activatedAt {
+            lastActivatedAtByPID[app.pid] = activatedAt
+        }
+        runningRegularAppsByPID[app.pid] = RunningRegularApp(
+            pid: app.pid,
+            bundleIdentifier: app.bundleIdentifier,
+            appName: app.localizedName,
+            isHidden: app.isHidden,
+            lastActivatedAt: lastActivatedAtByPID[app.pid]
+        )
+    }
+
     private func publishSnapshot() {
-        let ordered = store.orderedWindows()
+        let windows = store.orderedWindows()
+        let appEntries = WindowlessAppResolver.appEntries(
+            runningRegularApps: Array(runningRegularAppsByPID.values),
+            listedWindows: windows,
+            config: store.filterConfig
+        )
+        let ordered = windows + appEntries
         let changed = snapshotLock.withLock { state -> Bool in
             if state.items == ordered {
                 return false

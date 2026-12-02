@@ -1266,3 +1266,141 @@ final class AccessibilityPermissionHealthTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.affectedPIDs.isEmpty)
     }
 }
+
+final class WindowlessAppResolverTests: XCTestCase {
+    func testEmitsOnlyForWindowlessAppsRespectingNormalMinimizedAndProvisionalWindows() {
+        var store = WindowListStore(filterConfig: WindowFilterConfig(includeMinimized: true, includeWindowlessApps: true, selfPID: 999))
+        // App 100: normal visible window
+        store.upsert(makeWindow(id: 1, pid: 100, bundleID: "com.example.normal", appName: "Normal", title: "Doc"))
+        // App 200: minimized window (still counts as having a listed window when includeMinimized=true)
+        store.upsert(makeWindow(id: 2, pid: 200, bundleID: "com.example.min", appName: "MinApp", title: "Min", isMinimized: true))
+        // App 300: provisional window (handle unresolved yet -> still counts as having a window!)
+        var provisional = makeWindow(id: 3, pid: 300, bundleID: "com.example.prov", appName: "ProvApp", title: "ProvApp")
+        provisional.isProvisional = true
+        store.upsert(provisional)
+
+        let listedWindows = store.orderedWindows()
+        let runningApps = [
+            RunningRegularApp(pid: 100, bundleIdentifier: "com.example.normal", appName: "Normal", lastActivatedAt: 50),
+            RunningRegularApp(pid: 200, bundleIdentifier: "com.example.min", appName: "MinApp", lastActivatedAt: 40),
+            RunningRegularApp(pid: 300, bundleIdentifier: "com.example.prov", appName: "ProvApp", lastActivatedAt: 30),
+            RunningRegularApp(pid: 400, bundleIdentifier: "com.tencent.xinWeChat", appName: "微信", lastActivatedAt: 60),
+            RunningRegularApp(pid: 999, bundleIdentifier: "io.tabhop.TabHop", appName: "TabHop", lastActivatedAt: 70),
+        ]
+
+        let appEntries = WindowlessAppResolver.appEntries(
+            runningRegularApps: runningApps,
+            listedWindows: listedWindows,
+            config: store.filterConfig
+        )
+
+        XCTAssertEqual(appEntries.count, 1)
+        XCTAssertEqual(appEntries[0].pid, 400)
+        XCTAssertEqual(appEntries[0].id, WindowID.forAppEntry(pid: 400))
+        XCTAssertTrue(appEntries[0].id.isAppEntryID)
+        XCTAssertTrue(appEntries[0].isAppEntry)
+        XCTAssertNil(appEntries[0].windowNumber)
+        XCTAssertEqual(appEntries[0].displayTitle, "微信")
+        XCTAssertEqual(appEntries[0].appBadgeText, "应用")
+        XCTAssertNil(appEntries[0].spaceBadgeText)
+
+        // Combined list places app entries strictly after all window entries (including minimized).
+        let combined = listedWindows + appEntries
+        XCTAssertEqual(combined.map(\.pid), [100, 300, 200, 400])
+        XCTAssertFalse(combined[2].isAppEntry)
+        XCTAssertTrue(combined[2].isMinimized)
+        XCTAssertTrue(combined[3].isAppEntry)
+    }
+
+    func testExcludedAppsAndDisabledToggleSuppressAppEntries() {
+        let runningApps = [
+            RunningRegularApp(pid: 400, bundleIdentifier: "com.tencent.xinWeChat", appName: "微信", lastActivatedAt: 20),
+            RunningRegularApp(pid: 500, bundleIdentifier: "com.apple.finder", appName: "访达", lastActivatedAt: 10),
+        ]
+
+        let excludedConfig = WindowFilterConfig(
+            includeWindowlessApps: true,
+            excludedBundleIDs: ["com.tencent.xinWeChat"]
+        )
+        let afterExclude = WindowlessAppResolver.appEntries(
+            runningRegularApps: runningApps,
+            listedWindows: [],
+            config: excludedConfig
+        )
+        XCTAssertEqual(afterExclude.map(\.pid), [500])
+
+        let disabledConfig = WindowFilterConfig(includeWindowlessApps: false)
+        let afterDisable = WindowlessAppResolver.appEntries(
+            runningRegularApps: runningApps,
+            listedWindows: [],
+            config: disabledConfig
+        )
+        XCTAssertTrue(afterDisable.isEmpty)
+    }
+
+    func testAppEntryDisappearsOnceWindowAppearsAndReappearsWhenWindowCloses() {
+        var store = WindowListStore(filterConfig: WindowFilterConfig(includeWindowlessApps: true))
+        let wechatApp = RunningRegularApp(pid: 400, bundleIdentifier: "com.tencent.xinWeChat", appName: "微信", lastActivatedAt: 100)
+
+        // Initially no windows -> app entry shown.
+        let before = WindowlessAppResolver.appEntries(
+            runningRegularApps: [wechatApp],
+            listedWindows: store.orderedWindows(),
+            config: store.filterConfig
+        )
+        XCTAssertEqual(before.map(\.pid), [400])
+
+        // Reopened window arrives -> app entry disappears automatically.
+        store.upsert(makeWindow(id: 618, pid: 400, bundleID: "com.tencent.xinWeChat", appName: "微信", title: "微信"), promoteToFront: true)
+        let whileOpen = WindowlessAppResolver.appEntries(
+            runningRegularApps: [wechatApp],
+            listedWindows: store.orderedWindows(),
+            config: store.filterConfig
+        )
+        XCTAssertTrue(whileOpen.isEmpty)
+
+        // Window closes again -> app entry returns.
+        store.removeWindow(WindowID(618))
+        let afterClose = WindowlessAppResolver.appEntries(
+            runningRegularApps: [wechatApp],
+            listedWindows: store.orderedWindows(),
+            config: store.filterConfig
+        )
+        XCTAssertEqual(afterClose.map(\.pid), [400])
+    }
+
+    func testMultipleAppEntriesSortByMostRecentActivationThenName() {
+        let runningApps = [
+            RunningRegularApp(pid: 1, bundleIdentifier: "com.example.c", appName: "Zeta", lastActivatedAt: nil),
+            RunningRegularApp(pid: 2, bundleIdentifier: "com.example.a", appName: "Alpha", lastActivatedAt: 10.0),
+            RunningRegularApp(pid: 3, bundleIdentifier: "com.example.b", appName: "Beta", lastActivatedAt: 50.0),
+            RunningRegularApp(pid: 4, bundleIdentifier: "com.example.d", appName: "Echo", lastActivatedAt: nil),
+            RunningRegularApp(pid: 5, bundleIdentifier: "com.example.e", appName: "Delta", lastActivatedAt: 30.0),
+        ]
+
+        let entries = WindowlessAppResolver.appEntries(
+            runningRegularApps: runningApps,
+            listedWindows: [],
+            config: WindowFilterConfig(includeWindowlessApps: true)
+        )
+
+        // Expected: Beta (50) -> Delta (30) -> Alpha (10) -> Echo (nil, "Echo") -> Zeta (nil, "Zeta")
+        XCTAssertEqual(entries.map(\.appName), ["Beta", "Delta", "Alpha", "Echo", "Zeta"])
+    }
+
+    func testLegacyPreferencesJSONWithoutIncludeWindowlessAppsDefaultsToTrue() throws {
+        let legacyJSON = """
+        {
+          "shortcut": { "keyCode": 48, "modifiers": 1 },
+          "includeMinimized": false,
+          "excludedBundleIDs": ["com.example.skip"],
+          "launchAtLogin": true
+        }
+        """
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decoded.includeWindowlessApps)
+        XCTAssertFalse(decoded.includeMinimized)
+        XCTAssertEqual(decoded.excludedBundleIDs, ["com.example.skip"])
+        XCTAssertTrue(decoded.launchAtLogin)
+    }
+}

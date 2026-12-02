@@ -3,12 +3,28 @@ import Foundation
 public struct WindowID: Hashable, Sendable, CustomStringConvertible {
     public let rawValue: UInt64
 
+    /// High-bit sentinel reserving a disjoint ID namespace for windowless app entries,
+    /// avoiding collisions with both 32-bit `CGWindowID` and fallback synthetic IDs (`>= 1 << 32`).
+    public static let appEntrySentinelBit: UInt64 = 1 << 63
+
     public init(_ rawValue: UInt64) {
         self.rawValue = rawValue
     }
 
+    public static func forAppEntry(pid: Int32) -> WindowID {
+        WindowID(appEntrySentinelBit | UInt64(UInt32(bitPattern: pid)))
+    }
+
+    public var isAppEntryID: Bool {
+        (rawValue & Self.appEntrySentinelBit) != 0
+    }
+
     public var description: String {
-        "WindowID(\(rawValue))"
+        if isAppEntryID {
+            let pid = Int32(bitPattern: UInt32(truncatingIfNeeded: rawValue))
+            return "AppEntry(\(pid))"
+        }
+        return "WindowID(\(rawValue))"
     }
 }
 
@@ -127,6 +143,9 @@ public struct WindowItem: Equatable, Identifiable, Sendable {
     public let isMinimized: Bool
     public let isAppHidden: Bool
     public let spaceLocation: WindowSpaceLocation
+    /// True when this item represents a running regular app with no currently listed windows
+    /// (selecting it reopens/activates the app like clicking its Dock icon).
+    public let isAppEntry: Bool
 
     public init(
         id: WindowID,
@@ -137,7 +156,8 @@ public struct WindowItem: Equatable, Identifiable, Sendable {
         title: String,
         isMinimized: Bool,
         isAppHidden: Bool = false,
-        spaceLocation: WindowSpaceLocation = .currentDesktop
+        spaceLocation: WindowSpaceLocation = .currentDesktop,
+        isAppEntry: Bool = false
     ) {
         self.id = id
         self.windowNumber = windowNumber
@@ -148,6 +168,7 @@ public struct WindowItem: Equatable, Identifiable, Sendable {
         self.isMinimized = isMinimized
         self.isAppHidden = isAppHidden
         self.spaceLocation = spaceLocation
+        self.isAppEntry = isAppEntry
     }
 
     public init(metadata: WindowMetadata) {
@@ -160,6 +181,7 @@ public struct WindowItem: Equatable, Identifiable, Sendable {
         self.isMinimized = metadata.isMinimized
         self.isAppHidden = metadata.isAppHidden
         self.spaceLocation = metadata.spaceLocation
+        self.isAppEntry = false
     }
 
     public var displayTitle: String {
@@ -168,7 +190,11 @@ public struct WindowItem: Equatable, Identifiable, Sendable {
     }
 
     public var spaceBadgeText: String? {
-        guard !isMinimized else { return nil }
+        guard !isAppEntry, !isMinimized else { return nil }
         return spaceLocation.badgeText
+    }
+
+    public var appBadgeText: String? {
+        isAppEntry ? "应用" : nil
     }
 }

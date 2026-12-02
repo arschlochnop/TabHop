@@ -125,6 +125,12 @@ final class AppCoordinator {
         applyFilterPreferences()
     }
 
+    func setIncludeWindowlessApps(_ include: Bool) {
+        preferences.includeWindowlessApps = include
+        preferencesStore.save(preferences)
+        applyFilterPreferences()
+    }
+
     func setExcludedBundleIDs(_ bundleIDs: [String]) {
         preferences.excludedBundleIDs = bundleIDs
         preferencesStore.save(preferences)
@@ -204,6 +210,9 @@ final class AppCoordinator {
         settingsController.viewModel.onToggleIncludeMinimized = { [weak self] include in
             self?.setIncludeMinimized(include)
         }
+        settingsController.viewModel.onToggleIncludeWindowlessApps = { [weak self] include in
+            self?.setIncludeWindowlessApps(include)
+        }
         settingsController.viewModel.onUpdateExcludedBundleIDs = { [weak self] bundleIDs in
             self?.setExcludedBundleIDs(bundleIDs)
         }
@@ -225,6 +234,7 @@ final class AppCoordinator {
     private func applyFilterPreferences() {
         let config = WindowFilterConfig(
             includeMinimized: preferences.includeMinimized,
+            includeWindowlessApps: preferences.includeWindowlessApps,
             excludedBundleIDs: Set(preferences.excludedBundleIDs)
         )
         windowMonitor.updateFilterConfig(config)
@@ -412,6 +422,11 @@ final class AppCoordinator {
                     self?.permissionMonitor.reportHealthyAXCall()
                 },
                 onActivationFailed: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.windowMonitor.reconcileOnPanelOpen()
+                    }
+                },
+                onAppReopened: { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.windowMonitor.reconcileOnPanelOpen()
                     }

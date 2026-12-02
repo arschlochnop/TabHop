@@ -2,6 +2,7 @@ import Foundation
 
 public struct WindowFilterConfig: Equatable, Sendable {
     public var includeMinimized: Bool
+    public var includeWindowlessApps: Bool
     public var includeHiddenApps: Bool
     public var includeOtherSpaces: Bool
     public var excludedBundleIDs: Set<String>
@@ -10,6 +11,7 @@ public struct WindowFilterConfig: Equatable, Sendable {
 
     public init(
         includeMinimized: Bool = true,
+        includeWindowlessApps: Bool = true,
         includeHiddenApps: Bool = true,
         includeOtherSpaces: Bool = true,
         excludedBundleIDs: Set<String> = [],
@@ -17,6 +19,7 @@ public struct WindowFilterConfig: Equatable, Sendable {
         minimumWindowSize: Double = 60.0
     ) {
         self.includeMinimized = includeMinimized
+        self.includeWindowlessApps = includeWindowlessApps
         self.includeHiddenApps = includeHiddenApps
         self.includeOtherSpaces = includeOtherSpaces
         self.excludedBundleIDs = excludedBundleIDs

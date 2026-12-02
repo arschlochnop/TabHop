@@ -50,12 +50,68 @@ public final class WindowActivator: @unchecked Sendable {
         onAccessibilityDisabled: (@Sendable (pid_t) -> Void)? = nil,
         onAccessibilityHealthy: (@Sendable () -> Void)? = nil,
         onActivationFailed: (@Sendable () -> Void)? = nil,
+        onAppReopened: (@Sendable () -> Void)? = nil,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
         cancelPendingVerification()
         let generation = verificationLock.withLock { state -> UInt64 in
             state.generation &+= 1
             return state.generation
+        }
+
+        // Windowless app entry: behave like clicking the app's Dock icon via public APIs only
+        // (reopen + activate), letting the app decide how to show or create its window without
+        // touching any collapsed/ordered-out window handles.
+        if item.isAppEntry {
+            queue.async {
+                let runningApp = NSRunningApplication(processIdentifier: item.pid)
+                if runningApp?.isHidden == true {
+                    runningApp?.unhide()
+                }
+                let appURL = runningApp?.bundleURL
+                    ?? item.bundleIdentifier.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+
+                let notifyAfterReopen: @Sendable (Bool) -> Void = { ok in
+                    completion?(ok)
+                    if let onAppReopened {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            onAppReopened()
+                        }
+                    }
+                }
+
+                let bringAppFrontmost: @Sendable () -> Bool = {
+                    let appElement = AXUIElementCreateApplication(item.pid)
+                    AXUtilities.setTimeout(appElement, seconds: 0.4)
+                    let err = AXUtilities.setBool(appElement, attribute: kAXFrontmostAttribute, value: true)
+                    if err == .apiDisabled {
+                        onAccessibilityDisabled?(item.pid)
+                    } else if err == .success {
+                        onAccessibilityHealthy?()
+                    }
+                    let activated = runningApp?.activate() ?? false
+                    return activated || err == .success
+                }
+
+                if let appURL {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    config.hides = false
+                    config.createsNewApplicationInstance = false
+                    NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
+                        // Under macOS 14+ cooperative activation, a non-activating panel calling
+                        // openApplication delivers the Dock-reopen (`rapp`) event so the app shows
+                        // its window, while kAXFrontmostAttribute + activate ensures keyboard focus
+                        // transfers cleanly to the reopened app without touching any window handles.
+                        let frontOK = bringAppFrontmost()
+                        notifyAfterReopen(error == nil || frontOK)
+                    }
+                } else {
+                    let ok = bringAppFrontmost()
+                    notifyAfterReopen(ok)
+                }
+            }
+            return
         }
 
         queue.async { [weak self, registry, bridge, queue] in

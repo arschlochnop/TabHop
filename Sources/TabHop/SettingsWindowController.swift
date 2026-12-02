@@ -24,6 +24,7 @@ final class SettingsViewModel {
     var launchAtLoginError: String?
 
     var includeMinimized = true
+    var includeWindowlessApps = true
     var excludedApps: [ExcludedAppRow] = []
     var isFullModeAvailable = true
 
@@ -31,6 +32,7 @@ final class SettingsViewModel {
     var onSuspendHotkeys: ((Bool) -> Void)?
     var onToggleLaunchAtLogin: ((Bool) throws -> Void)?
     var onToggleIncludeMinimized: ((Bool) -> Void)?
+    var onToggleIncludeWindowlessApps: ((Bool) -> Void)?
     var onUpdateExcludedBundleIDs: (([String]) -> Void)?
     var onQuit: (() -> Void)?
 
@@ -40,6 +42,7 @@ final class SettingsViewModel {
         shortcut = preferences.shortcut
         launchAtLogin = preferences.launchAtLogin
         includeMinimized = preferences.includeMinimized
+        includeWindowlessApps = preferences.includeWindowlessApps
         excludedApps = preferences.excludedBundleIDs.map(Self.resolveAppRow(bundleID:))
         shortcutError = nil
         launchAtLoginError = nil
@@ -101,6 +104,11 @@ final class SettingsViewModel {
     func setIncludeMinimized(_ include: Bool) {
         includeMinimized = include
         onToggleIncludeMinimized?(include)
+    }
+
+    func setIncludeWindowlessApps(_ include: Bool) {
+        includeWindowlessApps = include
+        onToggleIncludeWindowlessApps?(include)
     }
 
     func addExcludedApp(bundleID: String) {
@@ -264,6 +272,15 @@ private struct SettingsView: View {
                 isOn: Binding(
                     get: { viewModel.includeMinimized },
                     set: { viewModel.setIncludeMinimized($0) }
+                )
+            )
+
+            // 4. Show windowless running apps
+            Toggle(
+                "显示没有窗口的应用",
+                isOn: Binding(
+                    get: { viewModel.includeWindowlessApps },
+                    set: { viewModel.setIncludeWindowlessApps($0) }
                 )
             )
 

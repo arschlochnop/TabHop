@@ -46,18 +46,38 @@ public struct ShortcutSpec: Codable, Hashable, Sendable {
 public struct AppPreferences: Codable, Equatable, Sendable {
     public var shortcut: ShortcutSpec
     public var includeMinimized: Bool
+    public var includeWindowlessApps: Bool
     public var excludedBundleIDs: [String]
     public var launchAtLogin: Bool
 
     public init(
         shortcut: ShortcutSpec = .defaultShortcut,
         includeMinimized: Bool = true,
+        includeWindowlessApps: Bool = true,
         excludedBundleIDs: [String] = [],
         launchAtLogin: Bool = false
     ) {
         self.shortcut = shortcut
         self.includeMinimized = includeMinimized
+        self.includeWindowlessApps = includeWindowlessApps
         self.excludedBundleIDs = excludedBundleIDs
         self.launchAtLogin = launchAtLogin
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case shortcut
+        case includeMinimized
+        case includeWindowlessApps
+        case excludedBundleIDs
+        case launchAtLogin
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.shortcut = try container.decodeIfPresent(ShortcutSpec.self, forKey: .shortcut) ?? .defaultShortcut
+        self.includeMinimized = try container.decodeIfPresent(Bool.self, forKey: .includeMinimized) ?? true
+        self.includeWindowlessApps = try container.decodeIfPresent(Bool.self, forKey: .includeWindowlessApps) ?? true
+        self.excludedBundleIDs = try container.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? []
+        self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
     }
 }

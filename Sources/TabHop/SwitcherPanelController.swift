@@ -87,7 +87,22 @@ private struct WindowTileView: View {
         .padding(.vertical, 10)
         .frame(width: SwitcherLayout.tileWidth, height: SwitcherLayout.tileHeight)
         .overlay(alignment: .topTrailing) {
-            if let badge = item.spaceBadgeText {
+            if let appBadge = item.appBadgeText {
+                Text(appBadge)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule()
+                            .fill(Color.accentColor.opacity(0.15))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.accentColor.opacity(0.4), lineWidth: 0.75)
+                    )
+                    .padding(6)
+            } else if let badge = item.spaceBadgeText {
                 Text(badge)
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.secondary)
