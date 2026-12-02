@@ -682,3 +682,227 @@ final class MonitorReliabilityTests: XCTestCase {
         XCTAssertEqual(ordered[0].spaceBadgeText, "桌面 3")
     }
 }
+
+final class WindowCandidateFilterTests: XCTestCase {
+    private func makeCandidate(
+        windowID: UInt32 = 100,
+        pid: Int32 = 10,
+        level: Int32 = 0,
+        parentWindowID: UInt32 = 0,
+        isDocumentSurface: Bool = true,
+        isOrderedIn: Bool = true,
+        isMinimizedTag: Bool = false,
+        isHiddenAppTag: Bool = false,
+        hasManagedDocumentTag: Bool = true,
+        appIsHidden: Bool = false,
+        bounds: WindowRect? = WindowRect(x: 0, y: 0, width: 800, height: 600)
+    ) -> WindowCandidateInput {
+        WindowCandidateInput(
+            windowID: windowID,
+            pid: pid,
+            level: level,
+            parentWindowID: parentWindowID,
+            isDocumentSurface: isDocumentSurface,
+            isOrderedIn: isOrderedIn,
+            isMinimizedTag: isMinimizedTag,
+            isHiddenAppTag: isHiddenAppTag,
+            hasManagedDocumentTag: hasManagedDocumentTag,
+            appIsHidden: appIsHidden,
+            bounds: bounds
+        )
+    }
+
+    func testAcceptsStandardMinimizedAndHiddenCandidates() {
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(makeCandidate(), minimumWindowSize: 60))
+
+        // Minimized window is accepted even if unordered and bounds are tiny or nil.
+        let minimized = makeCandidate(
+            isOrderedIn: false,
+            isMinimizedTag: true,
+            bounds: WindowRect(x: 0, y: 0, width: 10, height: 10)
+        )
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(minimized, minimumWindowSize: 60))
+
+        // Hidden-app window is accepted even if unordered and bounds are tiny.
+        let hidden = makeCandidate(
+            isOrderedIn: false,
+            isHiddenAppTag: true,
+            appIsHidden: true,
+            bounds: .zero
+        )
+        XCTAssertTrue(WindowCandidateFilter.shouldInclude(hidden, minimumWindowSize: 60))
+    }
+
+    func testRejectsNonStandardParentedTinyOrDeadSurfaces() {
+        // Non-zero level (floating panel / menu bar / tooltip).
+        XCTAssertFalse(WindowCandidateFilter.shouldInclude(makeCandidate(level: 3), minimumWindowSize: 60))
+        // Child window with parentWindowID != 0.
+        XCTAssertFalse(WindowCandidateFilter.shouldInclude(makeCandidate(parentWindowID: 42), minimumWindowSize: 60))
+        // Not a document surface.
+        XCTAssertFalse(WindowCandidateFilter.shouldInclude(makeCandidate(isDocumentSurface: false), minimumWindowSize: 60))
+        // Neither ordered-in, minimized, hidden, nor managed document.
+        XCTAssertFalse(
+            WindowCandidateFilter.shouldInclude(
+                makeCandidate(
+                    isOrderedIn: false,
+                    isMinimizedTag: false,
+                    isHiddenAppTag: false,
+                    hasManagedDocumentTag: false,
+                    appIsHidden: false
+                ),
+                minimumWindowSize: 60
+            )
+        )
+        // Tiny visible surface rejected by minimumWindowSize.
+        XCTAssertFalse(
+            WindowCandidateFilter.shouldInclude(
+                makeCandidate(bounds: WindowRect(x: 0, y: 0, width: 40, height: 80)),
+                minimumWindowSize: 60
+            )
+        )
+        XCTAssertFalse(
+            WindowCandidateFilter.shouldInclude(
+                makeCandidate(bounds: WindowRect(x: 0, y: 0, width: 120, height: 30)),
+                minimumWindowSize: 60
+            )
+        )
+    }
+}
+
+final class AppResultMergerTests: XCTestCase {
+    func testRetainsConfirmedPriorRecordAndUpdatesLiveState() {
+        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 4, cooldownSeconds: 30.0)
+        let confirmed = makeWindow(
+            id: 500,
+            pid: 42,
+            title: "Project Spec",
+            isMinimized: true,
+            isOnCurrentSpace: false,
+            spaceLocation: .otherDesktop(2)
+        )
+        let unresolved = UnresolvedWindowCandidate(
+            windowID: WindowID(500),
+            windowNumber: 500,
+            spaceLocation: .otherDesktop(3),
+            isFullscreen: false,
+            isMinimized: false, // deminiaturized on another space
+            isAppHidden: false,
+            frame: WindowRect(x: 20, y: 40, width: 900, height: 700),
+            hasWSRow: true
+        )
+
+        let output = AppResultMerger.merge(
+            AppResultMergeInput(
+                pid: 42,
+                bundleIdentifier: "com.example.editor",
+                appName: "Editor",
+                appIsHidden: false,
+                resolvedWindows: [],
+                unresolvedCandidates: [unresolved],
+                priorRecords: [WindowID(500): confirmed],
+                didCompleteCleanSweep: true,
+                now: 10.0
+            ),
+            tracker: &tracker
+        )
+
+        XCTAssertEqual(output.finalWindows.count, 1)
+        XCTAssertEqual(output.finalWindows[0].title, "Project Spec")
+        XCTAssertEqual(output.finalWindows[0].spaceLocation, .otherDesktop(3))
+        XCTAssertFalse(output.finalWindows[0].isMinimized)
+        XCTAssertFalse(output.finalWindows[0].isProvisional)
+        XCTAssertEqual(output.probeWindowIDs, [WindowID(500)])
+    }
+
+    func testProvisionalLifecycleSuppressesPreviouslyFailedAndDropsDuringCooldown() {
+        var tracker = ProvisionalWindowTracker(maxUnresolvedPasses: 2, cooldownSeconds: 30.0)
+        let candidate = UnresolvedWindowCandidate(
+            windowID: WindowID(777),
+            windowNumber: 777,
+            spaceLocation: .otherDesktop(2),
+            isFullscreen: false,
+            isMinimized: false,
+            isAppHidden: false,
+            frame: WindowRect(x: 0, y: 0, width: 600, height: 400),
+            hasWSRow: true
+        )
+
+        // Passes 1..2: first-seen provisional is displayed and scheduled for probing.
+        for t in [1.0, 2.0] {
+            let out = AppResultMerger.merge(
+                AppResultMergeInput(
+                    pid: 55,
+                    bundleIdentifier: "com.example.app",
+                    appName: "Demo",
+                    appIsHidden: false,
+                    resolvedWindows: [],
+                    unresolvedCandidates: [candidate],
+                    priorRecords: [:],
+                    didCompleteCleanSweep: true,
+                    now: t
+                ),
+                tracker: &tracker
+            )
+            XCTAssertEqual(out.finalWindows.count, 1)
+            XCTAssertTrue(out.finalWindows[0].isProvisional)
+            XCTAssertEqual(out.probeWindowIDs, [WindowID(777)])
+        }
+
+        // Pass 3: exhausted -> dropped from both finalWindows and probeWindowIDs (enters cooldown).
+        let dropped = AppResultMerger.merge(
+            AppResultMergeInput(
+                pid: 55,
+                bundleIdentifier: "com.example.app",
+                appName: "Demo",
+                appIsHidden: false,
+                resolvedWindows: [],
+                unresolvedCandidates: [candidate],
+                priorRecords: [:],
+                didCompleteCleanSweep: true,
+                now: 3.0
+            ),
+            tracker: &tracker
+        )
+        XCTAssertTrue(dropped.finalWindows.isEmpty)
+        XCTAssertTrue(dropped.probeWindowIDs.isEmpty)
+
+        // After cooldown expires (>= 33.0): silent background re-probe (NOT emitted in finalWindows,
+        // but returned in probeWindowIDs).
+        let silentReprobe = AppResultMerger.merge(
+            AppResultMergeInput(
+                pid: 55,
+                bundleIdentifier: "com.example.app",
+                appName: "Demo",
+                appIsHidden: false,
+                resolvedWindows: [],
+                unresolvedCandidates: [candidate],
+                priorRecords: [:],
+                didCompleteCleanSweep: true,
+                now: 35.0
+            ),
+            tracker: &tracker
+        )
+        XCTAssertTrue(silentReprobe.finalWindows.isEmpty)
+        XCTAssertEqual(silentReprobe.probeWindowIDs, [WindowID(777)])
+
+        // Once resolved by AX, appears normally and clears previouslyFailedIDs.
+        let resolvedMeta = makeWindow(id: 777, pid: 55, title: "Real Title")
+        let resolvedOut = AppResultMerger.merge(
+            AppResultMergeInput(
+                pid: 55,
+                bundleIdentifier: "com.example.app",
+                appName: "Demo",
+                appIsHidden: false,
+                resolvedWindows: [resolvedMeta],
+                unresolvedCandidates: [],
+                priorRecords: [:],
+                didCompleteCleanSweep: true,
+                now: 36.0
+            ),
+            tracker: &tracker
+        )
+        XCTAssertEqual(resolvedOut.finalWindows.map(\.title), ["Real Title"])
+        XCTAssertTrue(resolvedOut.probeWindowIDs.isEmpty)
+        XCTAssertFalse(tracker.previouslyFailedIDs.contains(WindowID(777)))
+    }
+}
