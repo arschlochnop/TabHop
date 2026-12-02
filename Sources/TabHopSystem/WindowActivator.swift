@@ -2,25 +2,63 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import os
 import TabHopCore
 import TabHopPrivateAPI
 
-public final class WindowActivator: Sendable {
+public final class WindowActivator: @unchecked Sendable {
+    private struct VerificationState: @unchecked Sendable {
+        var generation: UInt64 = 0
+        var workItem: DispatchWorkItem?
+        var spaceObserver: NSObjectProtocol?
+    }
+
+    private static let sameSpaceVerifyDelay: TimeInterval = 0.15
+    private static let postSpaceSwitchVerifyDelay: TimeInterval = 0.15
+    private static let crossSpaceFallbackCap: TimeInterval = 1.0
+
     private let registry: AXElementRegistry
     private let bridge: any WindowServerBridge
     private let queue = DispatchQueue(label: "com.tabhop.window-activator", qos: .userInteractive)
+    private let verificationLock = OSAllocatedUnfairLock(initialState: VerificationState())
 
     public init(registry: AXElementRegistry, bridge: any WindowServerBridge) {
         self.registry = registry
         self.bridge = bridge
     }
 
+    /// Cancels any in-flight post-activation verification / retry (e.g. when the user starts a new
+    /// switcher session or rapidly switches between windows).
+    public func cancelPendingVerification() {
+        var workItem: DispatchWorkItem?
+        var observer: NSObjectProtocol?
+        verificationLock.withLockUnchecked { state in
+            state.generation &+= 1
+            workItem = state.workItem
+            observer = state.spaceObserver
+            state.workItem = nil
+            state.spaceObserver = nil
+        }
+        workItem?.cancel()
+        if let observer {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
     public func activate(
         item: WindowItem,
         onAccessibilityDisabled: (@Sendable () -> Void)? = nil,
+        onActivationFailed: (@Sendable () -> Void)? = nil,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
-        queue.async { [registry, bridge, queue] in
+        cancelPendingVerification()
+        let generation = verificationLock.withLock { state -> UInt64 in
+            state.generation &+= 1
+            return state.generation
+        }
+
+        queue.async { [weak self, registry, bridge, queue] in
+            guard let self else { return }
             let handle = registry.element(for: item.id)
             let pid = handle?.pid ?? item.pid
             let windowElement = handle?.element
@@ -47,6 +85,7 @@ public final class WindowActivator: Sendable {
             }
 
             let wasMinimized = detectedMinimized
+            let isCrossSpace = !item.spaceLocation.isOnCurrentSpace
             nonisolated(unsafe) let capturedWindowElement = windowElement
 
             let performFocus: @Sendable () -> Bool = {
@@ -56,29 +95,25 @@ public final class WindowActivator: Sendable {
                         return true
                     }
                 }
+                return Self.performPublicFallbackFocus(
+                    pid: pid,
+                    windowElement: capturedWindowElement,
+                    onAccessibilityDisabled: onAccessibilityDisabled
+                )
+            }
 
-                // Public-API fallback activation sequence.
-                var raiseSuccess = false
-                if let capturedWindowElement {
-                    AXUtilities.setTimeout(capturedWindowElement, seconds: 0.4)
-                    let raiseErr = AXUtilities.performAction(capturedWindowElement, action: kAXRaiseAction)
-                    if raiseErr == .apiDisabled {
-                        onAccessibilityDisabled?()
-                        return false
-                    }
-                    raiseSuccess = (raiseErr == .success)
-                    _ = AXUtilities.setBool(capturedWindowElement, attribute: kAXMainAttribute, value: true)
-                }
-
-                let appElement = AXUIElementCreateApplication(pid)
-                AXUtilities.setTimeout(appElement, seconds: 0.4)
-                _ = AXUtilities.setBool(appElement, attribute: kAXFrontmostAttribute, value: true)
-
-                let activated = NSRunningApplication(processIdentifier: pid)?.activate() ?? false
-                if let capturedWindowElement {
-                    _ = AXUtilities.performAction(capturedWindowElement, action: kAXRaiseAction)
-                }
-                return activated || raiseSuccess
+            let finishAndVerify: @Sendable (Bool) -> Void = { [weak self] ok in
+                completion?(ok)
+                guard let self else { return }
+                self.schedulePostActivationVerification(
+                    generation: generation,
+                    pid: pid,
+                    windowNumber: windowNumber,
+                    windowElement: capturedWindowElement,
+                    isCrossSpace: isCrossSpace,
+                    onAccessibilityDisabled: onAccessibilityDisabled,
+                    onActivationFailed: onActivationFailed
+                )
             }
 
             if wasHidden {
@@ -90,7 +125,7 @@ public final class WindowActivator: Sendable {
                             _ = performFocus()
                         }
                     }
-                    completion?(ok)
+                    finishAndVerify(ok)
                 }
             } else {
                 let ok = performFocus()
@@ -99,8 +134,253 @@ public final class WindowActivator: Sendable {
                         _ = performFocus()
                     }
                 }
-                completion?(ok)
+                finishAndVerify(ok)
             }
         }
+    }
+
+    // MARK: - Item 10: Post-Activation Verification & Graduated Retry
+
+    private func schedulePostActivationVerification(
+        generation: UInt64,
+        pid: pid_t,
+        windowNumber: CGWindowID?,
+        windowElement: AXUIElement?,
+        isCrossSpace: Bool,
+        onAccessibilityDisabled: (@Sendable () -> Void)?,
+        onActivationFailed: (@Sendable () -> Void)?
+    ) {
+        nonisolated(unsafe) let capturedElement = windowElement
+
+        guard isCurrentGeneration(generation) else { return }
+
+        if !isCrossSpace {
+            scheduleVerificationWorkItem(
+                generation: generation,
+                delay: Self.sameSpaceVerifyDelay
+            ) { [weak self] in
+                self?.verifyAndRetryIfNeeded(
+                    generation: generation,
+                    pid: pid,
+                    windowNumber: windowNumber,
+                    windowElement: capturedElement,
+                    allowRetry: true,
+                    onAccessibilityDisabled: onAccessibilityDisabled,
+                    onActivationFailed: onActivationFailed
+                )
+            }
+            return
+        }
+
+        // Cross-Space / Fullscreen target: event-driven wait for activeSpaceDidChangeNotification
+        // (+ 150ms settle), backed by a 1.0s cap in case macOS doesn't emit a space change.
+        let observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.removeSpaceObserver(for: generation)
+            self.scheduleVerificationWorkItem(
+                generation: generation,
+                delay: Self.postSpaceSwitchVerifyDelay
+            ) { [weak self] in
+                self?.verifyAndRetryIfNeeded(
+                    generation: generation,
+                    pid: pid,
+                    windowNumber: windowNumber,
+                    windowElement: capturedElement,
+                    allowRetry: true,
+                    onAccessibilityDisabled: onAccessibilityDisabled,
+                    onActivationFailed: onActivationFailed
+                )
+            }
+        }
+
+        let fallbackItem = DispatchWorkItem { [weak self] in
+            guard let self, self.isCurrentGeneration(generation) else { return }
+            self.removeSpaceObserver(for: generation)
+            self.verifyAndRetryIfNeeded(
+                generation: generation,
+                pid: pid,
+                windowNumber: windowNumber,
+                windowElement: capturedElement,
+                allowRetry: true,
+                onAccessibilityDisabled: onAccessibilityDisabled,
+                onActivationFailed: onActivationFailed
+            )
+        }
+
+        var installed = false
+        verificationLock.withLockUnchecked { state in
+            guard state.generation == generation else { return }
+            state.workItem?.cancel()
+            if let oldObs = state.spaceObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(oldObs)
+            }
+            state.spaceObserver = observer
+            state.workItem = fallbackItem
+            installed = true
+        }
+        if installed {
+            queue.asyncAfter(deadline: .now() + Self.crossSpaceFallbackCap, execute: fallbackItem)
+        } else {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    private func verifyAndRetryIfNeeded(
+        generation: UInt64,
+        pid: pid_t,
+        windowNumber: CGWindowID?,
+        windowElement: AXUIElement?,
+        allowRetry: Bool,
+        onAccessibilityDisabled: (@Sendable () -> Void)?,
+        onActivationFailed: (@Sendable () -> Void)?
+    ) {
+        guard isCurrentGeneration(generation) else { return }
+
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if frontPID != pid {
+            if allowRetry {
+                _ = Self.performPublicFallbackFocus(
+                    pid: pid,
+                    windowElement: windowElement,
+                    onAccessibilityDisabled: onAccessibilityDisabled
+                )
+                nonisolated(unsafe) let capturedElement = windowElement
+                scheduleVerificationWorkItem(generation: generation, delay: Self.sameSpaceVerifyDelay) { [weak self] in
+                    self?.verifyAndRetryIfNeeded(
+                        generation: generation,
+                        pid: pid,
+                        windowNumber: windowNumber,
+                        windowElement: capturedElement,
+                        allowRetry: false,
+                        onAccessibilityDisabled: onAccessibilityDisabled,
+                        onActivationFailed: onActivationFailed
+                    )
+                }
+            } else {
+                onActivationFailed?()
+            }
+            return
+        }
+
+        // Frontmost app matches; now verify the target window itself is focused.
+        if isTargetWindowFocused(pid: pid, windowNumber: windowNumber, windowElement: windowElement) {
+            return
+        }
+
+        if allowRetry {
+            // App is already frontmost, only the focused window differs -> lightweight raise only.
+            if let windowElement {
+                AXUtilities.setTimeout(windowElement, seconds: 0.35)
+                _ = AXUtilities.setBool(windowElement, attribute: kAXMainAttribute, value: true)
+                let raiseErr = AXUtilities.performAction(windowElement, action: kAXRaiseAction)
+                if raiseErr == .apiDisabled {
+                    onAccessibilityDisabled?()
+                    return
+                }
+            } else if bridge.isFullModeAvailable, let wid = windowNumber, wid != 0 {
+                _ = bridge.focusWindow(pid: pid, windowID: wid, axElement: nil)
+            }
+
+            nonisolated(unsafe) let capturedElement = windowElement
+            scheduleVerificationWorkItem(generation: generation, delay: Self.sameSpaceVerifyDelay) { [weak self] in
+                self?.verifyAndRetryIfNeeded(
+                    generation: generation,
+                    pid: pid,
+                    windowNumber: windowNumber,
+                    windowElement: capturedElement,
+                    allowRetry: false,
+                    onAccessibilityDisabled: onAccessibilityDisabled,
+                    onActivationFailed: onActivationFailed
+                )
+            }
+        } else {
+            onActivationFailed?()
+        }
+    }
+
+    private func isTargetWindowFocused(
+        pid: pid_t,
+        windowNumber: CGWindowID?,
+        windowElement: AXUIElement?
+    ) -> Bool {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUtilities.setTimeout(appEl, seconds: 0.25)
+        let (_, focused) = AXUtilities.copyElement(appEl, attribute: kAXFocusedWindowAttribute)
+        let candidate = focused ?? AXUtilities.copyElement(appEl, attribute: kAXMainWindowAttribute).1
+        guard let candidate else { return false }
+
+        if let windowNumber, windowNumber != 0, let focusedWid = bridge.windowID(for: candidate) {
+            return focusedWid == windowNumber
+        }
+        if let windowElement {
+            return CFEqual(candidate, windowElement)
+        }
+        return true
+    }
+
+    private func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        verificationLock.withLock { $0.generation == generation }
+    }
+
+    private func removeSpaceObserver(for generation: UInt64) {
+        var observer: NSObjectProtocol?
+        verificationLock.withLockUnchecked { state in
+            guard state.generation == generation else { return }
+            observer = state.spaceObserver
+            state.spaceObserver = nil
+        }
+        if let observer {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    private func scheduleVerificationWorkItem(
+        generation: UInt64,
+        delay: TimeInterval,
+        action: @escaping @Sendable () -> Void
+    ) {
+        let item = DispatchWorkItem(block: action)
+        var installed = false
+        verificationLock.withLockUnchecked { state in
+            guard state.generation == generation else { return }
+            state.workItem?.cancel()
+            state.workItem = item
+            installed = true
+        }
+        if installed {
+            queue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    private static func performPublicFallbackFocus(
+        pid: pid_t,
+        windowElement: AXUIElement?,
+        onAccessibilityDisabled: (@Sendable () -> Void)?
+    ) -> Bool {
+        var raiseSuccess = false
+        if let windowElement {
+            AXUtilities.setTimeout(windowElement, seconds: 0.4)
+            let raiseErr = AXUtilities.performAction(windowElement, action: kAXRaiseAction)
+            if raiseErr == .apiDisabled {
+                onAccessibilityDisabled?()
+                return false
+            }
+            raiseSuccess = (raiseErr == .success)
+            _ = AXUtilities.setBool(windowElement, attribute: kAXMainAttribute, value: true)
+        }
+
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUtilities.setTimeout(appElement, seconds: 0.4)
+        _ = AXUtilities.setBool(appElement, attribute: kAXFrontmostAttribute, value: true)
+
+        let activated = NSRunningApplication(processIdentifier: pid)?.activate() ?? false
+        if let windowElement {
+            _ = AXUtilities.performAction(windowElement, action: kAXRaiseAction)
+        }
+        return activated || raiseSuccess
     }
 }

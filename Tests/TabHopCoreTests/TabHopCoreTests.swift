@@ -240,6 +240,18 @@ final class WindowListStoreTests: XCTestCase {
         store.filterConfig.excludedBundleIDs = []
         XCTAssertEqual(store.orderedWindows().map(\.id), [WindowID(1), WindowID(2), WindowID(3)])
     }
+
+    func testReconcileAllWindowsToleratesDuplicateWindowIDsWithoutCrashing() {
+        var store = WindowListStore()
+        let first = makeWindow(id: 1, pid: 10, title: "Old Title")
+        let duplicate = makeWindow(id: 1, pid: 10, title: "Latest Title")
+        let other = makeWindow(id: 2, pid: 20, title: "Second")
+        store.reconcileAllWindows([first, duplicate, other])
+
+        let ordered = store.orderedWindows()
+        XCTAssertEqual(ordered.map(\.id), [WindowID(1), WindowID(2)])
+        XCTAssertEqual(ordered[0].title, "Latest Title")
+    }
 }
 
 final class SwitcherSessionTests: XCTestCase {
@@ -356,6 +368,58 @@ final class SwitcherSessionTests: XCTestCase {
 
         XCTAssertEqual(session.updateItems([]), .cancel)
         XCTAssertEqual(session.phase, .idle)
+    }
+
+    func testUpdateItemsDuringSessionPreservesStableOrderUpdatesInPlaceAndAppendsNew() {
+        var session = SwitcherSession()
+        let initial = sampleItems(3) // Win1, Win2, Win3
+        _ = session.begin(items: initial, quickTapEnabled: false, focusedContext: .known(WindowID(1)))
+        XCTAssertEqual(session.selectedItem?.id, WindowID(2))
+
+        // Incoming update reverses MRU order, updates Win2's title & badge, removes Win1, adds Win4.
+        let win3 = initial[2]
+        let updatedWin2 = WindowItem(
+            metadata: WindowMetadata(
+                id: WindowID(2),
+                pid: 102,
+                bundleIdentifier: "com.example.app2",
+                appName: "App2",
+                title: "Win2 Renamed",
+                role: "AXWindow",
+                subrole: "AXStandardWindow",
+                isMinimized: false,
+                frame: WindowRect(x: 0, y: 0, width: 800, height: 600),
+                isOnCurrentSpace: false,
+                spaceLocation: .otherDesktop(2)
+            )
+        )
+        let newWin4 = WindowItem(
+            metadata: WindowMetadata(
+                id: WindowID(4),
+                pid: 104,
+                bundleIdentifier: "com.example.app4",
+                appName: "App4",
+                title: "Win4",
+                role: "AXWindow",
+                subrole: "AXStandardWindow",
+                isMinimized: false,
+                frame: WindowRect(x: 0, y: 0, width: 800, height: 600),
+                isOnCurrentSpace: true
+            )
+        )
+
+        let res = session.updateItems([win3, newWin4, updatedWin2])
+        XCTAssertEqual(res, .selectionChanged)
+        // Existing survivors keep their original relative order (Win2 before Win3),
+        // Win1 is removed, and Win4 is appended to the end.
+        XCTAssertEqual(session.items.map(\.id), [WindowID(2), WindowID(3), WindowID(4)])
+        XCTAssertEqual(session.items[0].title, "Win2 Renamed")
+        XCTAssertEqual(session.items[0].spaceBadgeText, "桌面 2")
+        XCTAssertEqual(session.selectedItem?.id, WindowID(2))
+        XCTAssertEqual(session.selectedIndex, 0)
+
+        // Identical update is a no-op.
+        XCTAssertEqual(session.updateItems([win3, newWin4, updatedWin2]), .noop)
     }
 
     func testVerticalGridNavigationAndMouseSelection() {

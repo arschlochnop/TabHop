@@ -15,6 +15,9 @@ public final class WindowMonitor: @unchecked Sendable {
         var items: [WindowItem] = []
         var iconsByPID: [pid_t: NSImage] = [:]
         var activeFocusedWindowID: WindowID?
+        /// Monotonically incremented whenever a real focus transition or optimistic switch occurs
+        /// so a reconcile pass that started earlier cannot overwrite a newer focus or MRU head.
+        var focusVersion: UInt64 = 0
     }
 
     private struct BatchCollectorState: @unchecked Sendable {
@@ -26,6 +29,7 @@ public final class WindowMonitor: @unchecked Sendable {
         let generation: UInt64
         let isInitialSeed: Bool
         let passTimestamp: TimeInterval
+        let startFocusVersion: UInt64
         let apps: [AppSnapshot]
         let appsByPID: [pid_t: AppSnapshot]
         let rowsByPID: [pid_t: [WindowServerWindowRow]]
@@ -76,7 +80,11 @@ public final class WindowMonitor: @unchecked Sendable {
 
     private var workspaceObservers: [NSObjectProtocol] = []
     private var screenObserver: NSObjectProtocol?
-    private var isRunning = false
+    private let runningLock = OSAllocatedUnfairLock(initialState: false)
+    private var isRunning: Bool {
+        get { runningLock.withLock { $0 } }
+        set { runningLock.withLock { $0 = newValue } }
+    }
     private let selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
 
     public var onWindowsChanged: (@Sendable ([WindowItem]) -> Void)?
@@ -182,10 +190,13 @@ public final class WindowMonitor: @unchecked Sendable {
     /// Optimistically promotes the committed switch target so immediate rapid ⌥Tab presses
     /// reflect the newly chosen window before the async AX focus notification arrives.
     public func optimisticallyPromoteToFront(_ id: WindowID) {
+        snapshotLock.withLock { state in
+            state.activeFocusedWindowID = id
+            state.focusVersion &+= 1
+        }
         workQueue.async { [weak self] in
             guard let self else { return }
             self.store.promoteToFront(id, isOwnerAppActive: true)
-            self.snapshotLock.withLock { $0.activeFocusedWindowID = id }
             self.publishSnapshot()
         }
     }
@@ -296,16 +307,19 @@ public final class WindowMonitor: @unchecked Sendable {
 
     @MainActor
     private func captureRunningRegularApps() -> [AppSnapshot] {
+        let existingIconPIDs = snapshotLock.withLock { Set($0.iconsByPID.keys) }
         var result: [AppSnapshot] = []
-        var icons: [pid_t: NSImage] = [:]
+        var newIcons: [pid_t: NSImage] = [:]
 
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular else { continue }
             let pid = app.processIdentifier
             guard pid != selfPID else { continue }
 
-            if let icon = app.icon {
-                icons[pid] = icon
+            // Item 9: Fetch app.icon only once per PID (first sight or app launch),
+            // avoiding repeated icon lookups on the main thread during every reconcile.
+            if !existingIconPIDs.contains(pid), let icon = app.icon {
+                newIcons[pid] = icon
             }
 
             result.append(AppSnapshot(
@@ -317,10 +331,12 @@ public final class WindowMonitor: @unchecked Sendable {
             ))
         }
 
-        let capturedIcons = icons
-        snapshotLock.withLock { state in
-            for (pid, icon) in capturedIcons {
-                state.iconsByPID[pid] = icon
+        if !newIcons.isEmpty {
+            let capturedIcons = newIcons
+            snapshotLock.withLock { state in
+                for (pid, icon) in capturedIcons where state.iconsByPID[pid] == nil {
+                    state.iconsByPID[pid] = icon
+                }
             }
         }
 
@@ -340,9 +356,12 @@ public final class WindowMonitor: @unchecked Sendable {
                   let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             else { return }
 
+            // Item 11a: Clear focused window record for non-regular apps AND when TabHop's own
+            // Settings/Onboarding window activates (SwitcherPanel is non-activating and does not fire this).
             if app.activationPolicy != .regular || app.processIdentifier == self.selfPID {
-                if app.processIdentifier != self.selfPID {
-                    self.snapshotLock.withLock { $0.activeFocusedWindowID = nil }
+                self.snapshotLock.withLock { state in
+                    state.activeFocusedWindowID = nil
+                    state.focusVersion &+= 1
                 }
                 return
             }
@@ -367,7 +386,7 @@ public final class WindowMonitor: @unchecked Sendable {
             else { return }
 
             let snapshot = MainActor.assumeIsolated {
-                self.snapshotAndCacheIcon(for: app)
+                self.snapshotAndCacheIcon(for: app, forceRefreshIcon: true)
             }
             self.workQueue.async { [weak self] in
                 self?.handleApplicationLaunched(snapshot)
@@ -477,9 +496,10 @@ public final class WindowMonitor: @unchecked Sendable {
     }
 
     @MainActor
-    private func snapshotAndCacheIcon(for app: NSRunningApplication) -> AppSnapshot {
+    private func snapshotAndCacheIcon(for app: NSRunningApplication, forceRefreshIcon: Bool = false) -> AppSnapshot {
         let pid = app.processIdentifier
-        if let icon = app.icon {
+        let needsIcon = forceRefreshIcon || snapshotLock.withLock { $0.iconsByPID[pid] == nil }
+        if needsIcon, let icon = app.icon {
             snapshotLock.withLock { state in
                 state.iconsByPID[pid] = icon
             }
@@ -550,6 +570,7 @@ public final class WindowMonitor: @unchecked Sendable {
         fullModePassGeneration &+= 1
         let passGeneration = fullModePassGeneration
         let passTimestamp = CFAbsoluteTimeGetCurrent()
+        let startFocusVersion = snapshotLock.withLock { $0.focusVersion }
         destroyedDuringCurrentPass.removeAll()
 
         let appsByPID = Dictionary(apps.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
@@ -607,6 +628,7 @@ public final class WindowMonitor: @unchecked Sendable {
             generation: passGeneration,
             isInitialSeed: isInitialSeed,
             passTimestamp: passTimestamp,
+            startFocusVersion: startFocusVersion,
             apps: apps,
             appsByPID: appsByPID,
             rowsByPID: rowsByPID,
@@ -752,18 +774,28 @@ public final class WindowMonitor: @unchecked Sendable {
             }
             .map(\.id)
 
+        // Item 11b: Only overwrite focus & MRU head if no newer focus change or user switch
+        // happened while this reconcile pass was in flight.
+        let passStartFocusVersion = pass.startFocusVersion
+        let focusUnchanged = snapshotLock.withLock { $0.focusVersion == passStartFocusVersion }
+        let appliedFocusedID = focusUnchanged ? activeFocusedID : nil
+
         if pass.isInitialSeed {
             store.seedInitialWindows(allMetadata, zOrderedIDs: zOrderedIDs)
-            if let activeFocusedID {
-                store.promoteToFront(activeFocusedID, isOwnerAppActive: true)
+            if let appliedFocusedID {
+                store.promoteToFront(appliedFocusedID, isOwnerAppActive: true)
             }
         } else {
-            store.reconcileAllWindows(allMetadata, zOrderedIDs: zOrderedIDs, focusedID: activeFocusedID)
+            store.reconcileAllWindows(allMetadata, zOrderedIDs: zOrderedIDs, focusedID: appliedFocusedID)
         }
 
-        let resolvedFocusedID = activeFocusedID
-        snapshotLock.withLock { state in
-            state.activeFocusedWindowID = resolvedFocusedID
+        if focusUnchanged {
+            let resolvedFocusedID = activeFocusedID
+            snapshotLock.withLock { state in
+                if state.focusVersion == passStartFocusVersion {
+                    state.activeFocusedWindowID = resolvedFocusedID
+                }
+            }
         }
         publishSnapshot()
 
@@ -1101,6 +1133,7 @@ public final class WindowMonitor: @unchecked Sendable {
         activePass = nil
         destroyedDuringCurrentPass.removeAll()
         fullModePassGeneration &+= 1
+        let startFocusVersion = snapshotLock.withLock { $0.focusVersion }
 
         let spaceSnapshot = CGWindowSpaceSnapshot.capture()
         var usedZIndices = Set<Int>()
@@ -1126,18 +1159,26 @@ public final class WindowMonitor: @unchecked Sendable {
             }
         }
 
+        let focusUnchanged = snapshotLock.withLock { $0.focusVersion == startFocusVersion }
+        let appliedFocusedID = focusUnchanged ? activeFocusedID : nil
         let zOrderedIDs = zSortable.sorted { $0.1 < $1.1 }.map(\.0)
         if isInitialSeed {
             store.seedInitialWindows(allMetadata, zOrderedIDs: zOrderedIDs)
-            if let activeFocusedID {
-                store.promoteToFront(activeFocusedID, isOwnerAppActive: true)
+            if let appliedFocusedID {
+                store.promoteToFront(appliedFocusedID, isOwnerAppActive: true)
             }
         } else {
-            store.reconcileAllWindows(allMetadata, zOrderedIDs: zOrderedIDs, focusedID: activeFocusedID)
+            store.reconcileAllWindows(allMetadata, zOrderedIDs: zOrderedIDs, focusedID: appliedFocusedID)
         }
 
-        let resolvedFocusedID = activeFocusedID
-        snapshotLock.withLock { $0.activeFocusedWindowID = resolvedFocusedID }
+        if focusUnchanged {
+            let resolvedFocusedID = activeFocusedID
+            snapshotLock.withLock { state in
+                if state.focusVersion == startFocusVersion {
+                    state.activeFocusedWindowID = resolvedFocusedID
+                }
+            }
+        }
         publishSnapshot()
     }
 
@@ -1210,13 +1251,19 @@ public final class WindowMonitor: @unchecked Sendable {
             observerManager.subscribeWindowNotifications(pid: app.pid, windowID: metadata.id, element: targetWindow)
             store.upsert(metadata, promoteToFront: true)
             let isIncluded = WindowFilter.shouldInclude(metadata, config: store.filterConfig)
-            snapshotLock.withLock { $0.activeFocusedWindowID = isIncluded ? metadata.id : nil }
+            snapshotLock.withLock { state in
+                state.activeFocusedWindowID = isIncluded ? metadata.id : nil
+                state.focusVersion &+= 1
+            }
             publishSnapshot()
             return
         }
 
         // Activated app has no standard focused window (e.g. Finder desktop wallpaper).
-        snapshotLock.withLock { $0.activeFocusedWindowID = nil }
+        snapshotLock.withLock { state in
+            state.activeFocusedWindowID = nil
+            state.focusVersion &+= 1
+        }
         refreshSingleAppAsync(app)
     }
 
@@ -1248,6 +1295,7 @@ public final class WindowMonitor: @unchecked Sendable {
                 snapshotLock.withLock { state in
                     if state.activeFocusedWindowID == existingID {
                         state.activeFocusedWindowID = nil
+                        state.focusVersion &+= 1
                     }
                 }
                 publishSnapshot()
@@ -1268,6 +1316,7 @@ public final class WindowMonitor: @unchecked Sendable {
                 snapshotLock.withLock { state in
                     if state.activeFocusedWindowID == existingID {
                         state.activeFocusedWindowID = nil
+                        state.focusVersion &+= 1
                     }
                 }
                 publishSnapshot()
@@ -1289,7 +1338,10 @@ public final class WindowMonitor: @unchecked Sendable {
                 }
                 if let app = currentAppSnapshot(forPID: pid), app.isActive {
                     store.promoteToFront(existingID, isOwnerAppActive: true)
-                    snapshotLock.withLock { $0.activeFocusedWindowID = existingID }
+                    snapshotLock.withLock { state in
+                        state.activeFocusedWindowID = existingID
+                        state.focusVersion &+= 1
+                    }
                 }
                 publishSnapshot()
             } else if let app = currentAppSnapshot(forPID: pid) {
@@ -1308,7 +1360,10 @@ public final class WindowMonitor: @unchecked Sendable {
                 observerManager.subscribeWindowNotifications(pid: pid, windowID: metadata.id, element: element)
                 store.upsert(metadata, promoteToFront: app.isActive)
                 if app.isActive && WindowFilter.shouldInclude(metadata, config: store.filterConfig) {
-                    snapshotLock.withLock { $0.activeFocusedWindowID = metadata.id }
+                    snapshotLock.withLock { state in
+                        state.activeFocusedWindowID = metadata.id
+                        state.focusVersion &+= 1
+                    }
                 }
                 publishSnapshot()
             }
@@ -1331,7 +1386,10 @@ public final class WindowMonitor: @unchecked Sendable {
             }
 
             guard let windowElement else {
-                snapshotLock.withLock { $0.activeFocusedWindowID = nil }
+                snapshotLock.withLock { state in
+                    state.activeFocusedWindowID = nil
+                    state.focusVersion &+= 1
+                }
                 return
             }
 
@@ -1342,7 +1400,10 @@ public final class WindowMonitor: @unchecked Sendable {
                 if !existingRecord.isMinimized {
                     store.promoteToFront(existingID, isOwnerAppActive: true)
                     let included = WindowFilter.shouldInclude(existingRecord, config: store.filterConfig)
-                    snapshotLock.withLock { $0.activeFocusedWindowID = included ? existingID : nil }
+                    snapshotLock.withLock { state in
+                        state.activeFocusedWindowID = included ? existingID : nil
+                        state.focusVersion &+= 1
+                    }
                     publishSnapshot()
                 }
             } else if let metadata = resolver.buildSingleWindowMetadata(
@@ -1355,7 +1416,10 @@ public final class WindowMonitor: @unchecked Sendable {
                 observerManager.subscribeWindowNotifications(pid: pid, windowID: metadata.id, element: windowElement)
                 store.upsert(metadata, promoteToFront: !metadata.isMinimized)
                 let included = WindowFilter.shouldInclude(metadata, config: store.filterConfig)
-                snapshotLock.withLock { $0.activeFocusedWindowID = included ? metadata.id : nil }
+                snapshotLock.withLock { state in
+                    state.activeFocusedWindowID = included ? metadata.id : nil
+                    state.focusVersion &+= 1
+                }
                 publishSnapshot()
             }
 

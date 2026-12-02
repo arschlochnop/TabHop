@@ -211,6 +211,7 @@ final class SwitcherPanelController {
 
     var onHoverIndex: ((Int) -> Void)?
     var onClickIndex: ((Int) -> Void)?
+    var onOutsideClick: (() -> Void)?
 
     var currentColumnCount: Int {
         max(1, viewModel.maxColumns)
@@ -253,12 +254,19 @@ final class SwitcherPanelController {
     }
 
     func show(items: [WindowItem], selectedIndex: Int) {
+        #if DEBUG
+        let showStart = CFAbsoluteTimeGetCurrent()
+        #endif
         initialMouseLocation = NSEvent.mouseLocation
         hasMouseMovedSinceShow = false
         let targetScreen = screenUnderMouse() ?? NSScreen.main ?? NSScreen.screens.first
         applyLayout(items: items, selectedIndex: selectedIndex, on: targetScreen)
         panel.orderFrontRegardless()
         installMouseMonitors()
+        #if DEBUG
+        let showMs = (CFAbsoluteTimeGetCurrent() - showStart) * 1000.0
+        NSLog("[TabHop DEBUG] panel.show -> orderFrontRegardless: %.2f ms (items=%d)", showMs, items.count)
+        #endif
     }
 
     private func handleHover(index: Int) {
@@ -291,29 +299,47 @@ final class SwitcherPanelController {
     private func installMouseMonitors() {
         removeMouseMonitors()
 
-        globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+        globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
+            let eventType = event.type
             Task { @MainActor [weak self] in
-                self?.handleMouseMovedAtScreenLocation(NSEvent.mouseLocation)
+                guard let self, self.panel.isVisible else { return }
+                let screenPoint = NSEvent.mouseLocation
+                if eventType == .mouseMoved {
+                    self.handleMouseMovedAtScreenLocation(screenPoint)
+                } else if !self.panel.frame.contains(screenPoint) {
+                    // Item 13c: Clicking outside the switcher cancels the session immediately so
+                    // releasing the modifier does not yank focus back away from the clicked app.
+                    self.onOutsideClick?()
+                }
             }
         }
 
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self] event in
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
             guard let self, self.panel.isVisible else { return event }
             let screenPoint = NSEvent.mouseLocation
             if event.type == .mouseMoved {
                 self.handleMouseMovedAtScreenLocation(screenPoint)
                 return event
             }
-            if event.type == .leftMouseDown,
-               let index = SwitcherLayout.tileIndex(
-                   atScreenPoint: screenPoint,
-                   panelFrame: self.panel.frame,
-                   itemCount: self.viewModel.items.count,
-                   columns: self.viewModel.maxColumns
-               )
-            {
-                self.onClickIndex?(index)
-                return nil
+            if event.type == .leftMouseDown {
+                if let index = SwitcherLayout.tileIndex(
+                    atScreenPoint: screenPoint,
+                    panelFrame: self.panel.frame,
+                    itemCount: self.viewModel.items.count,
+                    columns: self.viewModel.maxColumns
+                ) {
+                    self.onClickIndex?(index)
+                    return nil
+                }
+                if !self.panel.frame.contains(screenPoint) {
+                    self.onOutsideClick?()
+                }
+            } else if event.type == .rightMouseDown, !self.panel.frame.contains(screenPoint) {
+                self.onOutsideClick?()
             }
             return event
         }

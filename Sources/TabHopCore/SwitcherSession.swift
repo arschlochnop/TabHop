@@ -185,17 +185,47 @@ public struct SwitcherSession: Sendable {
         }
 
         let previousSelectedID = selectedItem?.id
-        items = newItems
+        let incomingByID = Dictionary(
+            newItems.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
 
-        if let previousSelectedID,
-           let preservedIndex = newItems.firstIndex(where: { $0.id == previousSelectedID })
-        {
-            selectedIndex = preservedIndex
-        } else {
-            selectedIndex = min(selectedIndex, newItems.count - 1)
+        // Item 12: Keep existing items in a stable order during an active session so tiles
+        // never jump underneath the user's selection. Remove vanished windows, update titles/badges
+        // in place, and append brand-new windows to the end.
+        var merged: [WindowItem] = []
+        merged.reserveCapacity(newItems.count)
+        var seen = Set<WindowID>()
+
+        for existing in items {
+            if let updated = incomingByID[existing.id], seen.insert(existing.id).inserted {
+                merged.append(updated)
+            }
+        }
+        for incoming in newItems where seen.insert(incoming.id).inserted {
+            merged.append(incoming)
         }
 
-        return .selectionChanged
+        guard !merged.isEmpty else {
+            reset()
+            return .cancel
+        }
+
+        let changed = (merged != items)
+        items = merged
+
+        let nextSelectedIndex: Int
+        if let previousSelectedID,
+           let preservedIndex = merged.firstIndex(where: { $0.id == previousSelectedID })
+        {
+            nextSelectedIndex = preservedIndex
+        } else {
+            nextSelectedIndex = min(selectedIndex, merged.count - 1)
+        }
+        let selectionMoved = (nextSelectedIndex != selectedIndex)
+        selectedIndex = nextSelectedIndex
+
+        return (changed || selectionMoved) ? .selectionChanged : .noop
     }
 
     public mutating func commit() -> EventResult {

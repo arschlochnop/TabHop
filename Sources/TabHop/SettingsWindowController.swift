@@ -397,6 +397,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.window = win
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        viewModel.stopRecording()
+    }
+
+    func windowDidResignMain(_ notification: Notification) {
+        viewModel.stopRecording()
+    }
+
     func windowWillClose(_ notification: Notification) {
         viewModel.stopRecording()
         window = nil

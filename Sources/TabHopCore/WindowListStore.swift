@@ -131,7 +131,10 @@ public struct WindowListStore: Sendable {
         zOrderedIDs: [WindowID]? = nil,
         focusedID: WindowID? = nil
     ) {
-        let incomingByID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+        let incomingByID = Dictionary(
+            windows.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         records = incomingByID
 
         var nextOrder: [WindowID] = []

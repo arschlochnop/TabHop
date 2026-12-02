@@ -212,6 +212,9 @@ final class AppCoordinator {
         switcherPanel.onClickIndex = { [weak self] index in
             self?.handleMouseClickSelection(index: index)
         }
+        switcherPanel.onOutsideClick = { [weak self] in
+            self?.cancelActiveSession()
+        }
     }
 
     private func applyFilterPreferences() {
@@ -279,10 +282,14 @@ final class AppCoordinator {
 
     private func handleStepOrBegin(direction: SwitcherSession.Direction) {
         if !session.isActive {
+            #if DEBUG
+            let hotkeyStart = CFAbsoluteTimeGetCurrent()
+            #endif
+            // Cancel any pending post-activation verification from a prior switch immediately.
+            windowActivator.cancelPendingVerification()
+
             let items = windowMonitor.currentWindows()
             let focusedID = windowMonitor.currentFocusedWindowID()
-            // Non-blocking background reconciliation against system window list (Layer 3 freshness).
-            windowMonitor.reconcileOnPanelOpen()
 
             let result = session.begin(
                 items: items,
@@ -299,6 +306,17 @@ final class AppCoordinator {
                 switcherPanel.show(items: session.items, selectedIndex: session.selectedIndex)
             default:
                 break
+            }
+
+            #if DEBUG
+            let hotkeyToBeginMs = (CFAbsoluteTimeGetCurrent() - hotkeyStart) * 1000.0
+            NSLog("[TabHop DEBUG] hotkey -> handleStepOrBegin exit: %.2f ms (items=%d)", hotkeyToBeginMs, items.count)
+            #endif
+
+            // Item 9: Defer Layer 3 reconciliation to the next main-loop turn so the hotkey-to-panel
+            // hot path performs zero workspace enumeration before arming/showing the panel.
+            DispatchQueue.main.async { [weak self] in
+                self?.windowMonitor.reconcileOnPanelOpen()
             }
         } else {
             handleStepOnly(direction: direction)
@@ -382,6 +400,11 @@ final class AppCoordinator {
                 onAccessibilityDisabled: { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.permissionMonitor.refreshNow()
+                    }
+                },
+                onActivationFailed: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.windowMonitor.reconcileOnPanelOpen()
                     }
                 }
             )

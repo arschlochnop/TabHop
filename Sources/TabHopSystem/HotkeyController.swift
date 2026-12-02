@@ -131,12 +131,14 @@ public final class HotkeyController {
         }
 
         // Short fallback timer ONLY during active switcher session to catch modifier release
-        // even under Secure Input where global flagsChanged events are suppressed.
-        modifierPollTimer = Timer.scheduledTimer(withTimeInterval: 0.025, repeats: true) { [weak self] _ in
+        // even under Secure Input or menu-bar event tracking (must be in `.common` RunLoop mode).
+        let timer = Timer(timeInterval: 0.025, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.checkHardwareModifierState()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        modifierPollTimer = timer
 
         // Handle ultra-fast taps where modifier was already released before hotkey callback ran.
         if !arePrimaryModifiersCurrentlyHeld() {
