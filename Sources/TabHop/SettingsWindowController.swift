@@ -1,5 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
+import MacAppShell
+import MacAppShellCore
 import Observation
 import SwiftUI
 import TabHopCore
@@ -20,9 +22,6 @@ final class SettingsViewModel {
     var isRecordingShortcut = false
     var shortcutError: String?
 
-    var launchAtLogin = false
-    var launchAtLoginError: String?
-
     var includeMinimized = true
     var includeWindowlessApps = true
     var excludedApps: [ExcludedAppRow] = []
@@ -30,7 +29,6 @@ final class SettingsViewModel {
 
     var onUpdateShortcut: ((ShortcutSpec) -> Bool)?
     var onSuspendHotkeys: ((Bool) -> Void)?
-    var onToggleLaunchAtLogin: ((Bool) throws -> Void)?
     var onToggleIncludeMinimized: ((Bool) -> Void)?
     var onToggleIncludeWindowlessApps: ((Bool) -> Void)?
     var onUpdateExcludedBundleIDs: (([String]) -> Void)?
@@ -40,12 +38,10 @@ final class SettingsViewModel {
 
     func load(from preferences: AppPreferences) {
         shortcut = preferences.shortcut
-        launchAtLogin = preferences.launchAtLogin
         includeMinimized = preferences.includeMinimized
         includeWindowlessApps = preferences.includeWindowlessApps
         excludedApps = preferences.excludedBundleIDs.map(Self.resolveAppRow(bundleID:))
         shortcutError = nil
-        launchAtLoginError = nil
     }
 
     func toggleRecording() {
@@ -87,17 +83,6 @@ final class SettingsViewModel {
             shortcut = .defaultShortcut
         } else {
             shortcutError = "注册默认快捷键 ⌥Tab 失败，可能与其他应用冲突"
-        }
-    }
-
-    func setLaunchAtLogin(_ enabled: Bool) {
-        launchAtLoginError = nil
-        do {
-            try onToggleLaunchAtLogin?(enabled)
-            launchAtLogin = enabled
-        } catch {
-            launchAtLogin = !enabled
-            launchAtLoginError = "无法更新开机自启（请从 TabHop.app 启动后重试）"
         }
     }
 
@@ -205,16 +190,84 @@ final class SettingsViewModel {
     }
 }
 
-private struct SettingsView: View {
+private enum SettingsTab: Hashable {
+    case general
+    case data
+    case updates
+    case about
+}
+
+private struct SettingsRootView: View {
     var viewModel: SettingsViewModel
+    let launchAtLoginController: LaunchAtLoginController
+    let updater: GitHubUpdateChecker
+    let backupConfiguration: ConfigBackupConfiguration
+    let extraDiagnostics: () -> [DiagnosticsField]
+    let onCheckForUpdates: () -> Void
+    let onDidImportBackup: ([String]) -> Void
+
+    @State private var selectedTab: SettingsTab = .general
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        TabView(selection: $selectedTab) {
+            GeneralSettingsTab(
+                viewModel: viewModel,
+                launchAtLoginController: launchAtLoginController
+            )
+            .tabItem {
+                Label("通用", systemImage: "gearshape")
+            }
+            .tag(SettingsTab.general)
+
+            DataAndDiagnosticsTab(
+                backupConfiguration: backupConfiguration,
+                extraDiagnostics: extraDiagnostics,
+                onDidImportBackup: onDidImportBackup
+            )
+            .tabItem {
+                Label("数据", systemImage: "externaldrive")
+            }
+            .tag(SettingsTab.data)
+
+            UpdateSettingsView(updater: updater)
+                .tabItem {
+                    Label("更新", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .tag(SettingsTab.updates)
+
+            ScrollView {
+                AboutView(
+                    metadata: AppShellConfig.metadata,
+                    extraDiagnostics: extraDiagnostics,
+                    onCheckForUpdates: onCheckForUpdates
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .tabItem {
+                Label("关于", systemImage: "info.circle")
+            }
+            .tag(SettingsTab.about)
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            if newTab != .general {
+                viewModel.stopRecording()
+            }
+        }
+        .frame(width: 520, height: 490)
+    }
+}
+
+private struct GeneralSettingsTab: View {
+    var viewModel: SettingsViewModel
+    let launchAtLoginController: LaunchAtLoginController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
             // 1. Shortcut
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("切换快捷键")
-                        .frame(width: 110, alignment: .leading)
+                        .frame(width: 96, alignment: .leading)
 
                     Button(action: { viewModel.toggleRecording() }) {
                         Text(
@@ -243,30 +296,16 @@ private struct SettingsView: View {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.red)
-                        .padding(.leading, 114)
+                        .padding(.leading, 100)
                 }
             }
 
             Divider()
 
-            // 2. Launch at login
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle(
-                    "开机自启",
-                    isOn: Binding(
-                        get: { viewModel.launchAtLogin },
-                        set: { viewModel.setLaunchAtLogin($0) }
-                    )
-                )
+            // 2. Launch at login (MacAppShell LaunchAtLoginToggle)
+            LaunchAtLoginToggle("开机自启", controller: launchAtLoginController)
 
-                if let error = viewModel.launchAtLoginError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-            }
-
-            // 3. Include minimized windows
+            // 3. Window display options
             Toggle(
                 "包含最小化窗口",
                 isOn: Binding(
@@ -275,7 +314,6 @@ private struct SettingsView: View {
                 )
             )
 
-            // 4. Show windowless running apps
             Toggle(
                 "显示没有窗口的应用",
                 isOn: Binding(
@@ -355,7 +393,7 @@ private struct SettingsView: View {
                                 }
                             }
                         }
-                        .frame(height: 130)
+                        .frame(height: 120)
                     }
                 }
                 .background(
@@ -368,7 +406,7 @@ private struct SettingsView: View {
                 )
             }
 
-            Divider()
+            Spacer(minLength: 4)
 
             HStack {
                 if !viewModel.isFullModeAvailable {
@@ -384,25 +422,88 @@ private struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 440)
+    }
+}
+
+private struct DataAndDiagnosticsTab: View {
+    let backupConfiguration: ConfigBackupConfiguration
+    let extraDiagnostics: () -> [DiagnosticsField]
+    let onDidImportBackup: ([String]) -> Void
+
+    var body: some View {
+        Form {
+            Section("配置备份与恢复") {
+                ConfigBackupPanel(
+                    configuration: backupConfiguration,
+                    onDidImport: onDidImportBackup
+                )
+                Text("备份内容包含快捷键、最小化与无窗口应用选项及排除应用列表（preferences.json）。导入后立即生效，无需重启。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("诊断与问题反馈") {
+                DiagnosticsButtonsView(
+                    metadata: AppShellConfig.metadata,
+                    extraFields: extraDiagnostics
+                )
+                Text("复制的诊断信息仅包含系统版本、显示器配置、权限与追踪状态摘要，不包含任何窗口标题或隐私数据。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     let viewModel = SettingsViewModel()
+    private let launchAtLoginController: LaunchAtLoginController
+    private let updater: GitHubUpdateChecker
+    private let backupConfiguration: ConfigBackupConfiguration
+    private let extraDiagnostics: () -> [DiagnosticsField]
+    private let onCheckForUpdates: () -> Void
+    private let onDidImportBackup: ([String]) -> Void
     private var window: NSWindow?
 
+    init(
+        launchAtLoginController: LaunchAtLoginController,
+        updater: GitHubUpdateChecker,
+        backupConfiguration: ConfigBackupConfiguration,
+        extraDiagnostics: @escaping () -> [DiagnosticsField],
+        onCheckForUpdates: @escaping () -> Void,
+        onDidImportBackup: @escaping ([String]) -> Void
+    ) {
+        self.launchAtLoginController = launchAtLoginController
+        self.updater = updater
+        self.backupConfiguration = backupConfiguration
+        self.extraDiagnostics = extraDiagnostics
+        self.onCheckForUpdates = onCheckForUpdates
+        self.onDidImportBackup = onDidImportBackup
+        super.init()
+    }
+
     func show(preferences: AppPreferences) {
+        launchAtLoginController.refresh()
         viewModel.load(from: preferences)
 
         if let window {
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             return
         }
 
-        let hosting = NSHostingController(rootView: SettingsView(viewModel: viewModel))
+        let rootView = SettingsRootView(
+            viewModel: viewModel,
+            launchAtLoginController: launchAtLoginController,
+            updater: updater,
+            backupConfiguration: backupConfiguration,
+            extraDiagnostics: extraDiagnostics,
+            onCheckForUpdates: onCheckForUpdates,
+            onDidImportBackup: onDidImportBackup
+        )
+        let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(contentViewController: hosting)
         win.title = "TabHop 设置"
         win.styleMask = [.titled, .closable]
@@ -410,7 +511,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.delegate = self
         win.center()
         win.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         self.window = win
     }
 

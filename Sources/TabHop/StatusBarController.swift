@@ -11,6 +11,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     var onOpenPermissions: (() -> Void)?
     var onOpenSettings: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    var onOpenAbout: (() -> Void)?
+    var onReportIssue: (() -> Void)?
     var onQuit: (() -> Void)?
     var onMenuWillOpen: (() -> Void)?
 
@@ -102,8 +105,34 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let updateItem = NSMenuItem(
+            title: "检查更新…",
+            action: #selector(handleCheckForUpdates),
+            keyEquivalent: ""
+        )
+        updateItem.target = self
+        menu.addItem(updateItem)
+
+        let aboutItem = NSMenuItem(
+            title: "关于 \(AppShellConfig.metadata.appName)",
+            action: #selector(handleOpenAbout),
+            keyEquivalent: ""
+        )
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
+        let reportItem = NSMenuItem(
+            title: "反馈问题…",
+            action: #selector(handleReportIssue),
+            keyEquivalent: ""
+        )
+        reportItem.target = self
+        menu.addItem(reportItem)
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(
-            title: "退出 TabHop",
+            title: "退出 \(AppShellConfig.metadata.appName)",
             action: #selector(handleQuit),
             keyEquivalent: "q"
         )
@@ -117,6 +146,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleOpenSettings() {
         onOpenSettings?()
+    }
+
+    @objc private func handleCheckForUpdates() {
+        onCheckForUpdates?()
+    }
+
+    @objc private func handleOpenAbout() {
+        onOpenAbout?()
+    }
+
+    @objc private func handleReportIssue() {
+        onReportIssue?()
     }
 
     @objc private func handleQuit() {

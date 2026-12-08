@@ -192,4 +192,15 @@ codesign --verify --deep --strict "$STAGING_APP"
 rm -rf "$FINAL_APP"
 mv "$STAGING_APP" "$FINAL_APP"
 
+ZIP_NAME="${APP_NAME}-v${VERSION}-macOS-${ARCH}.zip"
+ZIP_PATH="$OUTPUT_DIR/$ZIP_NAME"
+SHA_PATH="${ZIP_PATH}.sha256"
+
+echo "==> 生成 Release 压缩包与 SHA-256 校验文件..."
+rm -f "$ZIP_PATH" "$SHA_PATH"
+ditto -c -k --sequesterRsrc --keepParent "$FINAL_APP" "$ZIP_PATH"
+(cd "$OUTPUT_DIR" && shasum -a 256 "$ZIP_NAME" > "$(basename "$SHA_PATH")")
+
 echo "完成: $FINAL_APP"
+echo "压缩包: $ZIP_PATH"
+echo "校验和: $SHA_PATH ($(cat "$SHA_PATH"))"

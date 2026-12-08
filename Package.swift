@@ -12,6 +12,9 @@ let package = Package(
         .library(name: "TabHopSystem", targets: ["TabHopSystem"]),
         .executable(name: "TabHop", targets: ["TabHop"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/arschlochnop/MacAppShell.git", from: "1.0.0"),
+    ],
     targets: [
         .target(
             name: "TabHopCore",
@@ -32,12 +35,17 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("ServiceManagement"),
             ]
         ),
         .executableTarget(
             name: "TabHop",
-            dependencies: ["TabHopCore", "TabHopPrivateAPI", "TabHopSystem"],
+            dependencies: [
+                "TabHopCore",
+                "TabHopPrivateAPI",
+                "TabHopSystem",
+                .product(name: "MacAppShell", package: "MacAppShell"),
+                .product(name: "MacAppShellCore", package: "MacAppShell"),
+            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
