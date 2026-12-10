@@ -228,6 +228,28 @@ public struct SwitcherSession: Sendable {
         return (changed || selectionMoved) ? .selectionChanged : .noop
     }
 
+    public mutating func removeItem(id: WindowID) -> EventResult {
+        guard phase != .idle else {
+            return .noop
+        }
+        guard let removedIndex = items.firstIndex(where: { $0.id == id }) else {
+            return .noop
+        }
+
+        items.remove(at: removedIndex)
+        guard !items.isEmpty else {
+            reset()
+            return .cancel
+        }
+
+        if removedIndex < selectedIndex {
+            selectedIndex -= 1
+        } else if selectedIndex >= items.count {
+            selectedIndex = items.count - 1
+        }
+        return .selectionChanged
+    }
+
     public mutating func commit() -> EventResult {
         guard phase != .idle else {
             return .noop

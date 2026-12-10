@@ -54,6 +54,7 @@ final class AppCoordinator {
 
     private var preferences: AppPreferences = AppPreferences()
     private var session = SwitcherSession()
+    private var recentlyDismissedIDs = Set<WindowID>()
     private var quickTapWorkItem: DispatchWorkItem?
     private var activeAppObserver: NSObjectProtocol?
     private var isHotkeySuspended = false
@@ -365,6 +366,9 @@ final class AppCoordinator {
         switcherPanel.onClickIndex = { [weak self] index in
             self?.handleMouseClickSelection(index: index)
         }
+        switcherPanel.onCloseIndex = { [weak self] index in
+            self?.handleMouseCloseSelection(index: index)
+        }
         switcherPanel.onOutsideClick = { [weak self] in
             self?.cancelActiveSession()
         }
@@ -440,6 +444,7 @@ final class AppCoordinator {
             #endif
             // Cancel any pending post-activation verification from a prior switch immediately.
             windowActivator.cancelPendingVerification()
+            recentlyDismissedIDs.removeAll()
 
             let items = windowMonitor.currentWindows()
             let focusedID = windowMonitor.currentFocusedWindowID()
@@ -518,6 +523,39 @@ final class AppCoordinator {
         handleModifiersReleased()
     }
 
+    private func handleMouseCloseSelection(index: Int) {
+        guard session.isActive, session.items.indices.contains(index) else { return }
+        let target = session.items[index]
+        recentlyDismissedIDs.insert(target.id)
+
+        let result = session.removeItem(id: target.id)
+        switch result {
+        case .selectionChanged:
+            if session.phase == .visible {
+                switcherPanel.update(items: session.items, selectedIndex: session.selectedIndex)
+            }
+        case .cancel:
+            cancelActiveSession()
+        default:
+            break
+        }
+
+        windowActivator.closeOrQuit(
+            item: target,
+            onAccessibilityDisabled: { [weak self] pid in
+                self?.permissionMonitor.reportAPIDisabled(pid: pid)
+            },
+            onAccessibilityHealthy: { [weak self] in
+                self?.permissionMonitor.reportHealthyAXCall()
+            },
+            onSettled: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.windowMonitor.reconcileOnPanelOpen()
+                }
+            }
+        )
+    }
+
     private func armQuickTapTimer() {
         cancelQuickTapTimer()
         let workItem = DispatchWorkItem { [weak self] in
@@ -543,6 +581,7 @@ final class AppCoordinator {
     private func handleModifiersReleased() {
         guard session.isActive else { return }
         cancelQuickTapTimer()
+        recentlyDismissedIDs.removeAll()
         let result = session.commit()
         switcherPanel.hide()
 
@@ -572,6 +611,7 @@ final class AppCoordinator {
 
     private func cancelActiveSession() {
         cancelQuickTapTimer()
+        recentlyDismissedIDs.removeAll()
         _ = session.cancel()
         hotkeyController.endSessionTracking()
         switcherPanel.hide()
@@ -579,7 +619,10 @@ final class AppCoordinator {
 
     private func handleWindowsUpdated(_ items: [WindowItem]) {
         guard session.isActive else { return }
-        let result = session.updateItems(items)
+        let filteredItems = recentlyDismissedIDs.isEmpty
+            ? items
+            : items.filter { !recentlyDismissedIDs.contains($0.id) }
+        let result = session.updateItems(filteredItems)
         switch result {
         case .selectionChanged:
             if session.phase == .visible {

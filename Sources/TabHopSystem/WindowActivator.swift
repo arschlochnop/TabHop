@@ -461,4 +461,83 @@ public final class WindowActivator: @unchecked Sendable {
         }
         return activated || raiseSuccess
     }
+
+    // MARK: - In-Switcher Close Window / Quit App
+
+    /// Closes a normal window via its public AX close button (`kAXCloseButtonAttribute` → `kAXPressAction`),
+    /// or gracefully terminates the application (`terminate()`) when `item.isAppEntry` is `true`.
+    public func closeOrQuit(
+        item: WindowItem,
+        onAccessibilityDisabled: (@Sendable (pid_t) -> Void)? = nil,
+        onAccessibilityHealthy: (@Sendable () -> Void)? = nil,
+        onSettled: (@Sendable () -> Void)? = nil,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        queue.async { [registry, bridge] in
+            let notifySettled: @Sendable (Bool) -> Void = { ok in
+                completion?(ok)
+                if let onSettled {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        onSettled()
+                    }
+                }
+            }
+
+            if item.isAppEntry {
+                let ok = NSRunningApplication(processIdentifier: item.pid)?.terminate() ?? false
+                notifySettled(ok)
+                return
+            }
+
+            let handle = registry.element(for: item.id)
+            let pid = handle?.pid ?? item.pid
+            var targetElement = handle?.element
+
+            if targetElement == nil, let expectedWid = item.windowNumber {
+                let appElement = AXUIElementCreateApplication(pid)
+                AXUtilities.setTimeout(appElement, seconds: 0.4)
+                let (winErr, axWindows) = AXUtilities.copyElementArray(appElement, attribute: kAXWindowsAttribute)
+                if winErr == .apiDisabled {
+                    onAccessibilityDisabled?(pid)
+                    notifySettled(false)
+                    return
+                }
+                for candidate in axWindows {
+                    if let wid = bridge.windowID(for: candidate), wid == CGWindowID(expectedWid) {
+                        targetElement = candidate
+                        break
+                    }
+                }
+            }
+
+            guard let windowElement = targetElement else {
+                notifySettled(false)
+                return
+            }
+
+            AXUtilities.setTimeout(windowElement, seconds: 0.4)
+            let (btnErr, closeButton) = AXUtilities.copyElement(windowElement, attribute: kAXCloseButtonAttribute)
+            if btnErr == .apiDisabled {
+                onAccessibilityDisabled?(pid)
+                notifySettled(false)
+                return
+            }
+            guard let closeButton else {
+                notifySettled(false)
+                return
+            }
+
+            AXUtilities.setTimeout(closeButton, seconds: 0.4)
+            let pressErr = AXUtilities.performAction(closeButton, action: kAXPressAction)
+            if pressErr == .apiDisabled {
+                onAccessibilityDisabled?(pid)
+                notifySettled(false)
+                return
+            }
+            if pressErr == .success {
+                onAccessibilityHealthy?()
+            }
+            notifySettled(pressErr == .success)
+        }
+    }
 }

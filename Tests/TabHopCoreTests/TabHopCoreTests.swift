@@ -1228,6 +1228,89 @@ final class SwitcherGridGeometryTests: XCTestCase {
             )
         )
     }
+
+    func testHitTestDistinguishesTopRightCloseButtonFromTileBody() {
+        let cols = 3
+        let itemCount = 9
+        let panelSize = SwitcherGridGeometry.panelSize(forItemCount: itemCount, columns: cols, maxHeight: 400)
+        let panelFrame = CGRect(x: 100, y: 100, width: panelSize.width, height: panelSize.height)
+        let rowStep = SwitcherGridGeometry.tileHeight + SwitcherGridGeometry.spacing
+        let colStep = SwitcherGridGeometry.tileWidth + SwitcherGridGeometry.spacing
+
+        // Top-right corner of tile (row 0, col 1 -> index 1) hits closeButton(1).
+        let tile1ClosePoint = CGPoint(
+            x: panelFrame.minX + SwitcherGridGeometry.padding + colStep + SwitcherGridGeometry.tileWidth - 12,
+            y: panelFrame.maxY - SwitcherGridGeometry.padding - 12
+        )
+        XCTAssertEqual(
+            SwitcherGridGeometry.hitTest(
+                atScreenPoint: tile1ClosePoint,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: 0
+            ),
+            .closeButton(index: 1)
+        )
+
+        // Same screen point when scrolled down 1 full row hits closeButton(4) (row 1, col 1).
+        XCTAssertEqual(
+            SwitcherGridGeometry.hitTest(
+                atScreenPoint: tile1ClosePoint,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: rowStep
+            ),
+            .closeButton(index: 4)
+        )
+
+        // Center of tile 1 hits tile(1), not closeButton.
+        let tile1Center = CGPoint(
+            x: panelFrame.minX + SwitcherGridGeometry.padding + colStep + SwitcherGridGeometry.tileWidth / 2,
+            y: panelFrame.maxY - SwitcherGridGeometry.padding - SwitcherGridGeometry.tileHeight / 2
+        )
+        XCTAssertEqual(
+            SwitcherGridGeometry.hitTest(
+                atScreenPoint: tile1Center,
+                panelFrame: panelFrame,
+                itemCount: itemCount,
+                columns: cols,
+                scrollOffsetY: 0
+            ),
+            .tile(index: 1)
+        )
+    }
+
+    func testSwitcherSessionRemoveItemInPlaceAndCancelWhenLastRemoved() {
+        var session = SwitcherSession()
+        let items = [
+            WindowItem(metadata: makeWindow(id: 1, pid: 10, title: "A")),
+            WindowItem(metadata: makeWindow(id: 2, pid: 20, title: "B")),
+            WindowItem(metadata: makeWindow(id: 3, pid: 30, title: "C")),
+        ]
+        XCTAssertEqual(session.begin(items: items, direction: .forward, quickTapEnabled: false), .showPanel)
+        XCTAssertEqual(session.selectedIndex, 1) // "B"
+
+        // Removing item BEFORE selection ("A") keeps "B" selected at index 0.
+        XCTAssertEqual(session.removeItem(id: WindowID(1)), .selectionChanged)
+        XCTAssertTrue(session.isActive)
+        XCTAssertEqual(session.items.map(\.id), [WindowID(2), WindowID(3)])
+        XCTAssertEqual(session.selectedIndex, 0)
+        XCTAssertEqual(session.selectedItem?.id, WindowID(2))
+
+        // Removing currently selected item ("B") keeps session open and advances to "C".
+        XCTAssertEqual(session.removeItem(id: WindowID(2)), .selectionChanged)
+        XCTAssertTrue(session.isActive)
+        XCTAssertEqual(session.items.map(\.id), [WindowID(3)])
+        XCTAssertEqual(session.selectedIndex, 0)
+        XCTAssertEqual(session.selectedItem?.id, WindowID(3))
+
+        // Removing the final remaining item ("C") cancels the session cleanly.
+        XCTAssertEqual(session.removeItem(id: WindowID(3)), .cancel)
+        XCTAssertFalse(session.isActive)
+        XCTAssertTrue(session.items.isEmpty)
+    }
 }
 
 final class AccessibilityPermissionHealthTrackerTests: XCTestCase {

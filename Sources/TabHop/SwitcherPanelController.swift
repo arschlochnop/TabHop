@@ -8,6 +8,8 @@ import TabHopCore
 final class SwitcherViewModel {
     var items: [WindowItem] = []
     var selectedIndex: Int = 0
+    var hoveredIndex: Int? = nil
+    var isHoveringCloseButton: Bool = false
     var maxColumns: Int = 1
     var panelSize: CGSize = CGSize(width: 180, height: 136)
     var scrollOffsetY: CGFloat = 0
@@ -15,6 +17,7 @@ final class SwitcherViewModel {
     var iconProvider: (pid_t) -> NSImage? = { _ in nil }
     var onHoverIndex: ((Int) -> Void)?
     var onClickIndex: ((Int) -> Void)?
+    var onCloseIndex: ((Int) -> Void)?
 }
 
 private struct VisualEffectBackground: NSViewRepresentable {
@@ -32,10 +35,40 @@ private struct VisualEffectBackground: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
+private struct MinimalCloseMark: View {
+    let isHighlighted: Bool
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(isHighlighted ? Color.red.opacity(0.84) : Color.primary.opacity(0.14))
+
+            ZStack {
+                Capsule(style: .continuous)
+                    .fill(isHighlighted ? Color.white : Color.secondary)
+                    .frame(width: 8.5, height: 1.5)
+                    .rotationEffect(.degrees(45))
+                Capsule(style: .continuous)
+                    .fill(isHighlighted ? Color.white : Color.secondary)
+                    .frame(width: 8.5, height: 1.5)
+                    .rotationEffect(.degrees(-45))
+            }
+        }
+        .frame(
+            width: SwitcherGridGeometry.closeButtonSize,
+            height: SwitcherGridGeometry.closeButtonSize
+        )
+        .animation(.easeOut(duration: 0.1), value: isHighlighted)
+    }
+}
+
 private struct WindowTileView: View {
     let item: WindowItem
     let icon: NSImage?
     let isSelected: Bool
+    let isHovered: Bool
+    let isHoveringClose: Bool
+    let onClose: () -> Void
 
     var body: some View {
         VStack(spacing: 8) {
@@ -87,33 +120,46 @@ private struct WindowTileView: View {
         .padding(.vertical, 10)
         .frame(width: SwitcherLayout.tileWidth, height: SwitcherLayout.tileHeight)
         .overlay(alignment: .topTrailing) {
-            if let appBadge = item.appBadgeText {
-                Text(appBadge)
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule()
-                            .fill(Color.accentColor.opacity(0.15))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.accentColor.opacity(0.4), lineWidth: 0.75)
-                    )
-                    .padding(6)
-            } else if let badge = item.spaceBadgeText {
-                Text(badge)
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule()
-                            .fill(Color.primary.opacity(0.10))
-                    )
-                    .padding(6)
+            ZStack(alignment: .topTrailing) {
+                if isHovered {
+                    Button(action: onClose) {
+                        MinimalCloseMark(isHighlighted: isHoveringClose)
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.isAppEntry ? "退出 \(item.appName)" : "关闭窗口")
+                    .padding(SwitcherGridGeometry.closeButtonInset)
+                    .transition(.opacity)
+                } else if let appBadge = item.appBadgeText {
+                    Text(appBadge)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(Color.accentColor.opacity(0.15))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.accentColor.opacity(0.4), lineWidth: 0.75)
+                        )
+                        .padding(6)
+                        .transition(.opacity)
+                } else if let badge = item.spaceBadgeText {
+                    Text(badge)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(Color.primary.opacity(0.10))
+                        )
+                        .padding(6)
+                        .transition(.opacity)
+                }
             }
+            .animation(.easeOut(duration: 0.12), value: isHovered)
         }
         .background(
             RoundedRectangle(cornerRadius: 12)
@@ -144,14 +190,14 @@ enum SwitcherLayout {
         SwitcherGridGeometry.panelSize(forItemCount: count, columns: columns, maxHeight: maxHeight)
     }
 
-    static func tileIndex(
+    static func hitTest(
         atScreenPoint screenPoint: NSPoint,
         panelFrame: NSRect,
         itemCount: Int,
         columns: Int,
         scrollOffsetY: CGFloat = 0
-    ) -> Int? {
-        SwitcherGridGeometry.tileIndex(
+    ) -> TileHitRegion? {
+        SwitcherGridGeometry.hitTest(
             atScreenPoint: screenPoint,
             panelFrame: panelFrame,
             itemCount: itemCount,
@@ -174,17 +220,18 @@ private struct SwitcherGridView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVGrid(columns: cols, alignment: .center, spacing: SwitcherLayout.spacing) {
                     ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
+                        let isHovered = (viewModel.hoveredIndex == index)
                         WindowTileView(
                             item: item,
                             icon: viewModel.iconProvider(item.pid),
-                            isSelected: index == viewModel.selectedIndex
+                            isSelected: index == viewModel.selectedIndex,
+                            isHovered: isHovered,
+                            isHoveringClose: isHovered && viewModel.isHoveringCloseButton,
+                            onClose: {
+                                viewModel.onCloseIndex?(index)
+                            }
                         )
                         .id(item.id)
-                        .onHover { isHovering in
-                            if isHovering {
-                                viewModel.onHoverIndex?(index)
-                            }
-                        }
                         .onTapGesture {
                             viewModel.onClickIndex?(index)
                         }
@@ -230,6 +277,7 @@ final class SwitcherPanelController {
 
     var onHoverIndex: ((Int) -> Void)?
     var onClickIndex: ((Int) -> Void)?
+    var onCloseIndex: ((Int) -> Void)?
     var onOutsideClick: (() -> Void)?
 
     var currentColumnCount: Int {
@@ -266,6 +314,9 @@ final class SwitcherPanelController {
         viewModel.onClickIndex = { [weak self] index in
             self?.onClickIndex?(index)
         }
+        viewModel.onCloseIndex = { [weak self] index in
+            self?.onCloseIndex?(index)
+        }
     }
 
     var isVisible: Bool {
@@ -278,6 +329,8 @@ final class SwitcherPanelController {
         #endif
         initialMouseLocation = NSEvent.mouseLocation
         hasMouseMovedSinceShow = false
+        viewModel.hoveredIndex = nil
+        viewModel.isHoveringCloseButton = false
         viewModel.scrollOffsetY = 0
         viewModel.sessionRevision &+= 1
         let targetScreen = screenUnderMouse() ?? NSScreen.main ?? NSScreen.screens.first
@@ -307,14 +360,39 @@ final class SwitcherPanelController {
             guard distance > 3.0 else { return }
             hasMouseMovedSinceShow = true
         }
-        if let index = SwitcherLayout.tileIndex(
+        updateHoverState(atScreenLocation: screenPoint, notifySelection: true)
+    }
+
+    #if DEBUG
+    func debugSimulateMouseMove(to screenPoint: NSPoint) {
+        hasMouseMovedSinceShow = true
+        updateHoverState(atScreenLocation: screenPoint, notifySelection: true)
+    }
+    #endif
+
+    private func updateHoverState(atScreenLocation screenPoint: NSPoint, notifySelection: Bool) {
+        switch SwitcherLayout.hitTest(
             atScreenPoint: screenPoint,
             panelFrame: panel.frame,
             itemCount: viewModel.items.count,
             columns: viewModel.maxColumns,
             scrollOffsetY: viewModel.scrollOffsetY
         ) {
-            onHoverIndex?(index)
+        case .closeButton(let index):
+            viewModel.hoveredIndex = index
+            viewModel.isHoveringCloseButton = true
+            if notifySelection {
+                onHoverIndex?(index)
+            }
+        case .tile(let index):
+            viewModel.hoveredIndex = index
+            viewModel.isHoveringCloseButton = false
+            if notifySelection {
+                onHoverIndex?(index)
+            }
+        case nil:
+            viewModel.hoveredIndex = nil
+            viewModel.isHoveringCloseButton = false
         }
     }
 
@@ -348,14 +426,18 @@ final class SwitcherPanelController {
                 return event
             }
             if event.type == .leftMouseDown {
-                if let index = SwitcherLayout.tileIndex(
+                if let hit = SwitcherLayout.hitTest(
                     atScreenPoint: screenPoint,
                     panelFrame: self.panel.frame,
                     itemCount: self.viewModel.items.count,
                     columns: self.viewModel.maxColumns,
                     scrollOffsetY: self.viewModel.scrollOffsetY
                 ) {
-                    self.onClickIndex?(index)
+                    if case .closeButton(let index) = hit, self.viewModel.hoveredIndex == index {
+                        self.onCloseIndex?(index)
+                    } else {
+                        self.onClickIndex?(hit.index)
+                    }
                     return nil
                 }
                 if !self.panel.frame.contains(screenPoint) {
@@ -389,10 +471,18 @@ final class SwitcherPanelController {
             viewModel.items = items
             viewModel.selectedIndex = selectedIndex
         }
+        if hasMouseMovedSinceShow {
+            updateHoverState(atScreenLocation: NSEvent.mouseLocation, notifySelection: false)
+        } else {
+            viewModel.hoveredIndex = nil
+            viewModel.isHoveringCloseButton = false
+        }
     }
 
     func hide() {
         removeMouseMonitors()
+        viewModel.hoveredIndex = nil
+        viewModel.isHoveringCloseButton = false
         viewModel.scrollOffsetY = 0
         panel.orderOut(nil)
     }

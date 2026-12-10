@@ -1,12 +1,32 @@
 import CoreGraphics
 import Foundation
 
-/// Pure layout & hit-testing geometry for the switcher tile grid, accounting for vertical scroll offset.
+/// Hit-test region inside the switcher grid.
+public enum TileHitRegion: Equatable, Sendable {
+    case tile(index: Int)
+    case closeButton(index: Int)
+
+    public var index: Int {
+        switch self {
+        case .tile(let index), .closeButton(let index):
+            return index
+        }
+    }
+}
+
+/// Pure layout & hit-testing geometry for the switcher tile grid, accounting for vertical scroll offset
+/// and the top-right hover close button hit area.
 public enum SwitcherGridGeometry {
     public static let tileWidth: CGFloat = 148
     public static let tileHeight: CGFloat = 104
     public static let spacing: CGFloat = 10
     public static let padding: CGFloat = 16
+    /// Visual diameter of the hover close button in the top-right corner of a tile.
+    public static let closeButtonSize: CGFloat = 20
+    /// Inset from the top and right edges of the tile for the visual close button.
+    public static let closeButtonInset: CGFloat = 6
+    /// Generous top-right square hit zone covering the button and corner margin so clicks on × never miss.
+    public static let closeButtonHitSize: CGFloat = 30
 
     public static func columns(forItemCount count: Int, screenVisibleWidth: CGFloat) -> Int {
         guard count > 0 else { return 1 }
@@ -24,15 +44,15 @@ public enum SwitcherGridGeometry {
         return CGSize(width: width, height: clampedHeight)
     }
 
-    /// Maps a point inside `panelFrame` (AppKit screen coordinates, bottom-left origin) to a tile index,
-    /// incorporating the current vertical `scrollOffsetY` (`>= 0`, increasing as content scrolls down).
-    public static func tileIndex(
+    /// Maps a point inside `panelFrame` (AppKit screen coordinates, bottom-left origin) to either
+    /// a tile's top-right close button or the tile body, accounting for vertical `scrollOffsetY`.
+    public static func hitTest(
         atScreenPoint screenPoint: CGPoint,
         panelFrame: CGRect,
         itemCount: Int,
         columns: Int,
         scrollOffsetY: CGFloat = 0
-    ) -> Int? {
+    ) -> TileHitRegion? {
         guard itemCount > 0, columns > 0, panelFrame.contains(screenPoint) else { return nil }
         let localX = screenPoint.x - panelFrame.minX - padding
         let clampedScrollY = max(0, scrollOffsetY)
@@ -50,6 +70,28 @@ public enum SwitcherGridGeometry {
         guard offsetX <= tileWidth, offsetY <= tileHeight else { return nil }
 
         let index = row * columns + col
-        return index < itemCount ? index : nil
+        guard index < itemCount else { return nil }
+
+        if offsetX >= (tileWidth - closeButtonHitSize) && offsetY <= closeButtonHitSize {
+            return .closeButton(index: index)
+        }
+        return .tile(index: index)
+    }
+
+    /// Convenience wrapper returning only the tile index regardless of whether the point is over × or body.
+    public static func tileIndex(
+        atScreenPoint screenPoint: CGPoint,
+        panelFrame: CGRect,
+        itemCount: Int,
+        columns: Int,
+        scrollOffsetY: CGFloat = 0
+    ) -> Int? {
+        hitTest(
+            atScreenPoint: screenPoint,
+            panelFrame: panelFrame,
+            itemCount: itemCount,
+            columns: columns,
+            scrollOffsetY: scrollOffsetY
+        )?.index
     }
 }
