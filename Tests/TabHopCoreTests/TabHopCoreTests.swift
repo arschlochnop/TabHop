@@ -472,12 +472,123 @@ final class SwitcherSessionTests: XCTestCase {
 final class ShortcutSpecTests: XCTestCase {
     func testShortcutValidation() {
         XCTAssertTrue(ShortcutSpec.defaultShortcut.isValidForSwitcher)
-        XCTAssertFalse(ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.command]).isValidForSwitcher)
-        XCTAssertFalse(ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.command, .shift]).isValidForSwitcher)
+        XCTAssertFalse(ShortcutSpec.defaultShortcut.requiresEventTap)
+
+        let cmdTab = ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.command])
+        let cmdShiftTab = ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.command, .shift])
+        XCTAssertTrue(cmdTab.isValidForSwitcher)
+        XCTAssertTrue(cmdTab.requiresEventTap)
+        XCTAssertTrue(cmdShiftTab.isValidForSwitcher)
+        XCTAssertTrue(cmdShiftTab.requiresEventTap)
+
         XCTAssertFalse(ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: []).isValidForSwitcher)
         XCTAssertFalse(ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.shift]).isValidForSwitcher)
-        XCTAssertTrue(ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.control]).isValidForSwitcher)
-        XCTAssertTrue(ShortcutSpec(keyCode: 50, modifiers: [.option]).isValidForSwitcher)
+
+        let ctrlTab = ShortcutSpec(keyCode: ShortcutSpec.tabKeyCode, modifiers: [.control])
+        let optBacktick = ShortcutSpec(keyCode: 50, modifiers: [.option])
+        let cmdBacktick = ShortcutSpec(keyCode: 50, modifiers: [.command])
+        XCTAssertTrue(ctrlTab.isValidForSwitcher)
+        XCTAssertFalse(ctrlTab.requiresEventTap)
+        XCTAssertTrue(optBacktick.isValidForSwitcher)
+        XCTAssertFalse(optBacktick.requiresEventTap)
+        XCTAssertTrue(cmdBacktick.isValidForSwitcher)
+        XCTAssertFalse(cmdBacktick.requiresEventTap)
+    }
+
+    func testEventTapMatcherConsumesCommandTabAndSessionKeysWithoutAffectingOtherKeys() {
+        let cmdTab = ShortcutSpec.commandTabShortcut
+
+        // Primary forward & backward triggers work both when idle and during active session.
+        XCTAssertEqual(
+            EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: ShortcutSpec.tabKeyCode,
+                modifiers: [.command],
+                isAutoRepeat: false,
+                shortcut: cmdTab,
+                isSessionActive: false
+            ),
+            .consume(action: .primaryForward, isAutoRepeat: false)
+        )
+        XCTAssertEqual(
+            EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: ShortcutSpec.tabKeyCode,
+                modifiers: [.command, .shift],
+                isAutoRepeat: true,
+                shortcut: cmdTab,
+                isSessionActive: true
+            ),
+            .consume(action: .primaryBackward, isAutoRepeat: true)
+        )
+
+        // Unrelated shortcuts & normal keys ALWAYS pass through.
+        XCTAssertEqual(
+            EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: 8, // C
+                modifiers: [.command],
+                isAutoRepeat: false,
+                shortcut: cmdTab,
+                isSessionActive: false
+            ),
+            .passThrough
+        )
+        XCTAssertEqual(
+            EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: ShortcutSpec.tabKeyCode,
+                modifiers: [.option],
+                isAutoRepeat: false,
+                shortcut: cmdTab,
+                isSessionActive: false
+            ),
+            .passThrough
+        )
+
+        // Arrows and Escape pass through when idle, and consume ONLY during an active session.
+        XCTAssertEqual(
+            EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: EventTapHotkeyMatcher.rightArrowKeyCode,
+                modifiers: [.command],
+                isAutoRepeat: false,
+                shortcut: cmdTab,
+                isSessionActive: false
+            ),
+            .passThrough
+        )
+        XCTAssertEqual(
+            EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: EventTapHotkeyMatcher.rightArrowKeyCode,
+                modifiers: [.command],
+                isAutoRepeat: false,
+                shortcut: cmdTab,
+                isSessionActive: true
+            ),
+            .consume(action: .moveForward, isAutoRepeat: false)
+        )
+        XCTAssertEqual(
+            EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: EventTapHotkeyMatcher.escapeKeyCode,
+                modifiers: [],
+                isAutoRepeat: false,
+                shortcut: cmdTab,
+                isSessionActive: false
+            ),
+            .passThrough
+        )
+        XCTAssertEqual(
+            EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: EventTapHotkeyMatcher.escapeKeyCode,
+                modifiers: [.command],
+                isAutoRepeat: false,
+                shortcut: cmdTab,
+                isSessionActive: true
+            ),
+            .consume(action: .cancel, isAutoRepeat: false)
+        )
+
+        // KeyUp consumption & primary modifier hold checks.
+        XCTAssertFalse(EventTapHotkeyMatcher.shouldConsumeKeyUp(keyCode: ShortcutSpec.tabKeyCode, shortcut: cmdTab, isSessionActive: false))
+        XCTAssertTrue(EventTapHotkeyMatcher.shouldConsumeKeyUp(keyCode: ShortcutSpec.tabKeyCode, shortcut: cmdTab, isSessionActive: true))
+        XCTAssertTrue(EventTapHotkeyMatcher.arePrimaryModifiersHeld(modifiers: [.command, .shift], shortcut: cmdTab))
+        XCTAssertFalse(EventTapHotkeyMatcher.arePrimaryModifiersHeld(modifiers: [.shift], shortcut: cmdTab))
     }
 
     func testPreferencesCodableRoundTrip() throws {

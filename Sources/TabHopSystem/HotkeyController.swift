@@ -1,12 +1,16 @@
 import AppKit
 import Carbon.HIToolbox
+import CoreGraphics
 import Foundation
 import TabHopCore
 
-/// Registers global shortcuts via Carbon `RegisterEventHotKey` (public API, no CGEventTap).
-/// While a switcher session is active, temporarily registers navigation/cancel hotkeys
-/// (Left, Right, Escape) and monitors primary modifier release via `flagsChanged` plus a
-/// short 25ms `CGEventSource.flagsState` fallback. When idle, zero timers or monitors exist.
+/// Dual-engine global hotkey controller:
+/// - **Carbon `RegisterEventHotKey`** (default): used for `⌥Tab`, `⌃Tab`, and all non-reserved shortcuts
+///   (zero `CGEventTap`, works even in Secure Input fields).
+/// - **`CGEventTap` (`.cgSessionEventTap` + `.headInsertEventTap`)**: activated *only* when the user
+///   configures macOS Dock's reserved `⌘Tab` / `⌘⇧Tab`, swallowing the key before Dock sees it.
+///   Uses the existing Accessibility permission (no Screen Recording / Input Monitoring needed) and
+///   automatically re-enables itself on `tapDisabledByTimeout` / `tapDisabledByUserInput`.
 @MainActor
 public final class HotkeyController {
     public enum Action: Sendable {
@@ -35,10 +39,17 @@ public final class HotkeyController {
     public var onAction: ((Action) -> Void)?
     public var onModifiersReleased: (() -> Void)?
 
+    public private(set) var isUsingEventTap = false
+
     private var currentShortcut: ShortcutSpec = .defaultShortcut
     private var eventHandlerRef: EventHandlerRef?
     private var primaryHotKeyRefs: [EventHotKeyRef] = []
     private var sessionHotKeyRefs: [EventHotKeyRef] = []
+
+    // EventTap engine state (non-nil ONLY when `currentShortcut.requiresEventTap` is true)
+    private var eventTapPort: CFMachPort?
+    private var eventTapSource: CFRunLoopSource?
+    private var swallowedPrimaryKeyDown = false
 
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
@@ -48,7 +59,7 @@ public final class HotkeyController {
     private var isTrackingSession = false
 
     public init() {
-        installEventHandler()
+        installCarbonEventHandler()
     }
 
     isolated deinit {
@@ -65,6 +76,10 @@ public final class HotkeyController {
 
         guard shortcut.isValidForSwitcher else {
             return false
+        }
+
+        if shortcut.requiresEventTap {
+            return installPrimaryEventTap()
         }
 
         let carbonMods = carbonModifiers(from: shortcut.modifiers)
@@ -92,6 +107,7 @@ public final class HotkeyController {
 
     public func unregisterAll() {
         endSessionTracking()
+        teardownPrimaryEventTap()
         for ref in primaryHotKeyRefs {
             UnregisterEventHotKey(ref)
         }
@@ -102,20 +118,24 @@ public final class HotkeyController {
         guard !isTrackingSession else { return }
         isTrackingSession = true
 
-        let primaryMods = carbonModifiers(from: currentShortcut.modifiers.subtracting(.shift))
+        // In EventTap mode, session navigation/cancel keys are already intercepted by the tap.
+        // In Carbon mode, temporarily register session-only navigation/cancel hotkeys.
+        if !isUsingEventTap {
+            let primaryMods = carbonModifiers(from: currentShortcut.modifiers.subtracting(.shift))
 
-        let sessionDefs: [(HotKeyID, UInt32, UInt32)] = [
-            (.sessionLeft, UInt32(kVK_LeftArrow), primaryMods),
-            (.sessionRight, UInt32(kVK_RightArrow), primaryMods),
-            (.sessionUp, UInt32(kVK_UpArrow), primaryMods),
-            (.sessionDown, UInt32(kVK_DownArrow), primaryMods),
-            (.sessionEscapeWithModifier, UInt32(kVK_Escape), primaryMods),
-            (.sessionEscapeBare, UInt32(kVK_Escape), 0),
-        ]
+            let sessionDefs: [(HotKeyID, UInt32, UInt32)] = [
+                (.sessionLeft, UInt32(kVK_LeftArrow), primaryMods),
+                (.sessionRight, UInt32(kVK_RightArrow), primaryMods),
+                (.sessionUp, UInt32(kVK_UpArrow), primaryMods),
+                (.sessionDown, UInt32(kVK_DownArrow), primaryMods),
+                (.sessionEscapeWithModifier, UInt32(kVK_Escape), primaryMods),
+                (.sessionEscapeBare, UInt32(kVK_Escape), 0),
+            ]
 
-        for (id, keyCode, mods) in sessionDefs {
-            if let ref = registerSingleHotKey(id: id, keyCode: keyCode, modifiers: mods) {
-                sessionHotKeyRefs.append(ref)
+            for (id, keyCode, mods) in sessionDefs {
+                if let ref = registerSingleHotKey(id: id, keyCode: keyCode, modifiers: mods) {
+                    sessionHotKeyRefs.append(ref)
+                }
             }
         }
 
@@ -153,6 +173,7 @@ public final class HotkeyController {
     public func endSessionTracking() {
         guard isTrackingSession else { return }
         isTrackingSession = false
+        swallowedPrimaryKeyDown = false
 
         for ref in sessionHotKeyRefs {
             UnregisterEventHotKey(ref)
@@ -253,6 +274,18 @@ public final class HotkeyController {
         }
     }
 
+    private func hotKeyID(for eventTapAction: EventTapHotkeyAction) -> HotKeyID {
+        switch eventTapAction {
+        case .primaryForward: return .primaryForward
+        case .primaryBackward: return .primaryBackward
+        case .moveForward: return .sessionRight
+        case .moveBackward: return .sessionLeft
+        case .moveUp: return .sessionUp
+        case .moveDown: return .sessionDown
+        case .cancel: return .sessionEscapeWithModifier
+        }
+    }
+
     // MARK: - Modifier Checks
 
     public func arePrimaryModifiersCurrentlyHeld() -> Bool {
@@ -296,9 +329,164 @@ public final class HotkeyController {
         onModifiersReleased?()
     }
 
+    // MARK: - CGEventTap Engine (used ONLY for system-reserved ⌘Tab / ⌘⇧Tab)
+
+    private func installPrimaryEventTap() -> Bool {
+        teardownPrimaryEventTap()
+
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
+            | (1 << CGEventType.flagsChanged.rawValue)
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: hotkeyEventTapCallback,
+            userInfo: refcon
+        ) else {
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        eventTapPort = tap
+        eventTapSource = source
+        isUsingEventTap = true
+        return true
+    }
+
+    private func teardownPrimaryEventTap() {
+        isUsingEventTap = false
+        swallowedPrimaryKeyDown = false
+        if let tap = eventTapPort {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            eventTapPort = nil
+        }
+        if let source = eventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            eventTapSource = nil
+        }
+    }
+
+    fileprivate func handleCGEventTap(
+        type: CGEventType,
+        keyCode: UInt32,
+        flags: CGEventFlags,
+        isAutoRepeat: Bool
+    ) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTapPort {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return false
+        }
+
+        switch type {
+        case .flagsChanged:
+            if isTrackingSession {
+                let mods = shortcutModifiers(from: flags)
+                if !EventTapHotkeyMatcher.arePrimaryModifiersHeld(modifiers: mods, shortcut: currentShortcut) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.triggerModifiersReleased()
+                    }
+                }
+            }
+            return false
+
+        case .keyDown:
+            let mods = shortcutModifiers(from: flags)
+            let decision = EventTapHotkeyMatcher.matchKeyDown(
+                keyCode: keyCode,
+                modifiers: mods,
+                isAutoRepeat: isAutoRepeat,
+                shortcut: currentShortcut,
+                isSessionActive: isTrackingSession
+            )
+            switch decision {
+            case .passThrough:
+                return false
+            case .consume(let action, let autoRepeat):
+                if keyCode == currentShortcut.keyCode {
+                    swallowedPrimaryKeyDown = true
+                }
+                // Swallow hardware auto-repeat events and let `HotkeyRepeatState` drive uniform
+                // 0.4s / 0.1s stepping, matching Carbon mode without double-stepping.
+                if !autoRepeat {
+                    let mappedID = hotKeyID(for: action)
+                    // Dispatch asynchronously so the CGEventTap callback always returns in microseconds
+                    // and never risks `tapDisabledByTimeout` during SwiftUI panel rendering.
+                    DispatchQueue.main.async { [weak self] in
+                        self?.handleHotKeyPressed(id: mappedID)
+                    }
+                }
+                return true
+            }
+
+        case .keyUp:
+            let isPrimaryKeyUp = (keyCode == currentShortcut.keyCode && swallowedPrimaryKeyDown)
+            if isPrimaryKeyUp {
+                swallowedPrimaryKeyDown = false
+            }
+            let shouldConsume = isPrimaryKeyUp || EventTapHotkeyMatcher.shouldConsumeKeyUp(
+                keyCode: keyCode,
+                shortcut: currentShortcut,
+                isSessionActive: isTrackingSession
+            )
+            if shouldConsume {
+                let releasedIDs = matchingHotKeyIDs(forKeyCode: keyCode)
+                DispatchQueue.main.async { [weak self] in
+                    for id in releasedIDs {
+                        self?.handleHotKeyReleased(id: id)
+                    }
+                }
+                return true
+            }
+            return false
+
+        default:
+            return false
+        }
+    }
+
+    private func matchingHotKeyIDs(forKeyCode keyCode: UInt32) -> [HotKeyID] {
+        if keyCode == currentShortcut.keyCode {
+            return [.primaryForward, .primaryBackward]
+        }
+        switch keyCode {
+        case EventTapHotkeyMatcher.leftArrowKeyCode:
+            return [.sessionLeft]
+        case EventTapHotkeyMatcher.rightArrowKeyCode:
+            return [.sessionRight]
+        case EventTapHotkeyMatcher.upArrowKeyCode:
+            return [.sessionUp]
+        case EventTapHotkeyMatcher.downArrowKeyCode:
+            return [.sessionDown]
+        case EventTapHotkeyMatcher.escapeKeyCode:
+            return [.sessionEscapeWithModifier, .sessionEscapeBare]
+        default:
+            return []
+        }
+    }
+
+    private func shortcutModifiers(from flags: CGEventFlags) -> ShortcutModifiers {
+        var result: ShortcutModifiers = []
+        if flags.contains(.maskAlternate) { result.insert(.option) }
+        if flags.contains(.maskCommand) { result.insert(.command) }
+        if flags.contains(.maskControl) { result.insert(.control) }
+        if flags.contains(.maskShift) { result.insert(.shift) }
+        return result
+    }
+
     // MARK: - Carbon Event Plumbing
 
-    private func installEventHandler() {
+    private func installCarbonEventHandler() {
         var eventSpecs = [
             EventTypeSpec(
                 eventClass: OSType(kEventClassKeyboard),
@@ -343,20 +531,29 @@ public final class HotkeyController {
         return ref
     }
 
-    fileprivate func handleCarbonHotKeyPressed(id rawID: UInt32) {
-        guard let id = HotKeyID(rawValue: rawID) else { return }
+    private func handleHotKeyPressed(id: HotKeyID) {
         dispatchAction(for: id)
         let schedule = repeatState.keyPressed(
-            id: rawID,
+            id: id.rawValue,
             isRepeatable: isRepeatable(id),
             isSessionActive: isTrackingSession
         )
         applyRepeatSchedule(schedule)
     }
 
-    fileprivate func handleCarbonHotKeyReleased(id rawID: UInt32) {
-        let schedule = repeatState.keyReleased(id: rawID)
+    private func handleHotKeyReleased(id: HotKeyID) {
+        let schedule = repeatState.keyReleased(id: id.rawValue)
         applyRepeatSchedule(schedule)
+    }
+
+    fileprivate func handleCarbonHotKeyPressed(id rawID: UInt32) {
+        guard let id = HotKeyID(rawValue: rawID) else { return }
+        handleHotKeyPressed(id: id)
+    }
+
+    fileprivate func handleCarbonHotKeyReleased(id rawID: UInt32) {
+        guard let id = HotKeyID(rawValue: rawID) else { return }
+        handleHotKeyReleased(id: id)
     }
 
     private func carbonModifiers(from modifiers: ShortcutModifiers) -> UInt32 {
@@ -367,6 +564,30 @@ public final class HotkeyController {
         if modifiers.contains(.shift) { result |= UInt32(shiftKey) }
         return result
     }
+}
+
+private func hotkeyEventTapCallback(
+    _ proxy: CGEventTapProxy,
+    _ type: CGEventType,
+    _ event: CGEvent,
+    _ userData: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userData else {
+        return Unmanaged.passUnretained(event)
+    }
+    let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
+    let flags = event.flags
+    let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+    let controller = Unmanaged<HotkeyController>.fromOpaque(userData).takeUnretainedValue()
+    let shouldSwallow = MainActor.assumeIsolated {
+        controller.handleCGEventTap(
+            type: type,
+            keyCode: keyCode,
+            flags: flags,
+            isAutoRepeat: isAutoRepeat
+        )
+    }
+    return shouldSwallow ? nil : Unmanaged.passUnretained(event)
 }
 
 private func carbonHotKeyHandler(

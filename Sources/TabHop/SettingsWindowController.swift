@@ -5,6 +5,7 @@ import MacAppShellCore
 import Observation
 import SwiftUI
 import TabHopCore
+import TabHopSystem
 import UniformTypeIdentifiers
 
 @MainActor
@@ -35,6 +36,7 @@ final class SettingsViewModel {
     var onQuit: (() -> Void)?
 
     private var keyMonitor: Any?
+    private let recorderTap = ShortcutRecorderTap()
 
     func load(from preferences: AppPreferences) {
         shortcut = preferences.shortcut
@@ -58,17 +60,25 @@ final class SettingsViewModel {
         shortcutError = nil
         onSuspendHotkeys?(true)
 
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated {
-                self?.handleRecordedKeyDown(event)
+        // Prefer a short-lived CGEventTap while recording so pressing `⌘Tab` is captured directly
+        // without macOS Dock intercepting it; fall back to local monitor if tap cannot be created.
+        let startedTap = recorderTap.start { [weak self] keyCode, mods in
+            self?.handleRecordedKey(keyCode: keyCode, modifiers: mods)
+        }
+        if !startedTap {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleRecordedKeyDown(event)
+                }
+                return nil
             }
-            return nil
         }
     }
 
     func stopRecording() {
         guard isRecordingShortcut else { return }
         isRecordingShortcut = false
+        recorderTap.stop()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
@@ -83,6 +93,16 @@ final class SettingsViewModel {
             shortcut = .defaultShortcut
         } else {
             shortcutError = "注册默认快捷键 ⌥Tab 失败，可能与其他应用冲突"
+        }
+    }
+
+    func useCommandTabShortcut() {
+        stopRecording()
+        shortcutError = nil
+        if onUpdateShortcut?(.commandTabShortcut) == true {
+            shortcut = .commandTabShortcut
+        } else {
+            shortcutError = "接管 ⌘Tab 失败，请确认已开启辅助功能权限"
         }
     }
 
@@ -149,6 +169,11 @@ final class SettingsViewModel {
     private func handleRecordedKeyDown(_ event: NSEvent) {
         let keyCode = UInt32(event.keyCode)
         let mods = extractModifiers(from: event.modifierFlags)
+        handleRecordedKey(keyCode: keyCode, modifiers: mods)
+    }
+
+    private func handleRecordedKey(keyCode: UInt32, modifiers mods: ShortcutModifiers) {
+        guard isRecordingShortcut else { return }
 
         // Bare Escape cancels recording.
         if keyCode == UInt32(kVK_Escape) && mods.isEmpty {
@@ -158,7 +183,7 @@ final class SettingsViewModel {
 
         let candidate = ShortcutSpec(keyCode: keyCode, modifiers: mods)
         guard candidate.isValidForSwitcher else {
-            shortcutError = "快捷键需包含 ⌥ / ⌃ / ⌘ 之一，且不能使用系统保留的 ⌘Tab"
+            shortcutError = "快捷键需至少包含 ⌥ / ⌃ / ⌘ 之一"
             return
         }
 
@@ -166,6 +191,8 @@ final class SettingsViewModel {
         if onUpdateShortcut?(candidate) == true {
             shortcut = candidate
             shortcutError = nil
+        } else if candidate.requiresEventTap {
+            shortcutError = "接管 \(ShortcutFormatter.displayString(for: candidate)) 失败，请确认已开启辅助功能权限"
         } else {
             shortcutError = "无法注册 \(ShortcutFormatter.displayString(for: candidate))，可能已被其他应用占用"
         }
@@ -281,6 +308,14 @@ private struct GeneralSettingsTab: View {
                     .buttonStyle(.bordered)
                     .tint(viewModel.isRecordingShortcut ? .accentColor : nil)
 
+                    if viewModel.shortcut != .commandTabShortcut {
+                        Button("接管 ⌘Tab") {
+                            viewModel.useCommandTabShortcut()
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(Color.accentColor)
+                    }
+
                     if viewModel.shortcut != .defaultShortcut {
                         Button("恢复默认") {
                             viewModel.resetShortcutToDefault()
@@ -290,6 +325,13 @@ private struct GeneralSettingsTab: View {
                     }
 
                     Spacer()
+                }
+
+                if viewModel.shortcut.requiresEventTap {
+                    Text("已通过 CGEventTap 接管系统 ⌘Tab（密码框等安全输入场景下系统会临时回退自带切换器）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 100)
                 }
 
                 if let error = viewModel.shortcutError {

@@ -29,17 +29,21 @@ public struct ShortcutSpec: Codable, Hashable, Sendable {
         modifiers: [.option]
     )
 
+    public static let commandTabShortcut = ShortcutSpec(
+        keyCode: tabKeyCode,
+        modifiers: [.command]
+    )
+
     public var isValidForSwitcher: Bool {
-        // Must have at least one non-Shift modifier (so holding it can hold the switcher open),
-        // and must not take over macOS system Command+Tab.
+        // Must have at least one non-Shift modifier (so holding it can hold the switcher open).
         let primaryModifiers = modifiers.subtracting(.shift)
-        guard !primaryModifiers.isEmpty else {
-            return false
-        }
-        if keyCode == Self.tabKeyCode && primaryModifiers == [.command] {
-            return false
-        }
-        return true
+        return !primaryModifiers.isEmpty
+    }
+
+    /// True when the shortcut collides with macOS Dock's reserved `⌘Tab` / `⌘⇧Tab` switcher
+    /// and therefore must be intercepted via `CGEventTap` instead of Carbon `RegisterEventHotKey`.
+    public var requiresEventTap: Bool {
+        keyCode == Self.tabKeyCode && modifiers.subtracting(.shift) == [.command]
     }
 }
 

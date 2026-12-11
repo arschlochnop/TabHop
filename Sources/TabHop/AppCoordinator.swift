@@ -252,10 +252,15 @@ final class AppCoordinator {
         let appEntriesCount = items.filter(\.isAppEntry).count
         let windowEntriesCount = items.count - appEntriesCount
 
+        let hotkeyEngine = hotkeyController.isUsingEventTap ? "CGEventTap" : "Carbon"
+
         return [
             DiagnosticsField(label: "辅助功能权限", value: permissionText),
             DiagnosticsField(label: "完整模式", value: fullModeText),
-            DiagnosticsField(label: "切换快捷键", value: ShortcutFormatter.displayString(for: preferences.shortcut)),
+            DiagnosticsField(
+                label: "切换快捷键",
+                value: "\(ShortcutFormatter.displayString(for: preferences.shortcut)) (\(hotkeyEngine))"
+            ),
             DiagnosticsField(label: "开机自启", value: launchAtLoginText),
             DiagnosticsField(
                 label: "显示选项",
