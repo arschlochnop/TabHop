@@ -52,6 +52,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var includeMinimized: Bool
     public var includeWindowlessApps: Bool
     public var excludedBundleIDs: [String]
+    public var appLabels: [String: AppCustomLabel]
     public var launchAtLogin: Bool
 
     public init(
@@ -59,12 +60,14 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         includeMinimized: Bool = true,
         includeWindowlessApps: Bool = true,
         excludedBundleIDs: [String] = [],
+        appLabels: [String: AppCustomLabel] = [:],
         launchAtLogin: Bool = false
     ) {
         self.shortcut = shortcut
         self.includeMinimized = includeMinimized
         self.includeWindowlessApps = includeWindowlessApps
         self.excludedBundleIDs = excludedBundleIDs
+        self.appLabels = appLabels
         self.launchAtLogin = launchAtLogin
     }
 
@@ -73,6 +76,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case includeMinimized
         case includeWindowlessApps
         case excludedBundleIDs
+        case appLabels
         case launchAtLogin
     }
 
@@ -82,6 +86,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.includeMinimized = try container.decodeIfPresent(Bool.self, forKey: .includeMinimized) ?? true
         self.includeWindowlessApps = try container.decodeIfPresent(Bool.self, forKey: .includeWindowlessApps) ?? true
         self.excludedBundleIDs = try container.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? []
+        self.appLabels = try container.decodeIfPresent([String: AppCustomLabel].self, forKey: .appLabels) ?? [:]
         self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
     }
 }

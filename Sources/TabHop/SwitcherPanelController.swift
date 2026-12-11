@@ -3,10 +3,42 @@ import Observation
 import SwiftUI
 import TabHopCore
 
+extension AppLabelColor {
+    var swiftUIColor: Color? {
+        switch self {
+        case .none: return nil
+        case .blue: return Color(nsColor: .systemBlue)
+        case .green: return Color(nsColor: .systemGreen)
+        case .orange: return Color(nsColor: .systemOrange)
+        case .red: return Color(nsColor: .systemRed)
+        case .purple: return Color(nsColor: .systemPurple)
+        case .pink: return Color(nsColor: .systemPink)
+        case .yellow: return Color(nsColor: .systemYellow)
+        case .gray: return Color(nsColor: .systemGray)
+        }
+    }
+}
+
+struct AppLabelDotView: View {
+    let color: Color
+    let size: CGFloat
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .overlay(
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.6)
+            )
+            .frame(width: size, height: size)
+    }
+}
+
 @MainActor
 @Observable
 final class SwitcherViewModel {
     var items: [WindowItem] = []
+    var appLabels: [String: AppCustomLabel] = [:]
     var selectedIndex: Int = 0
     var hoveredIndex: Int? = nil
     var isHoveringCloseButton: Bool = false
@@ -64,6 +96,7 @@ private struct MinimalCloseMark: View {
 
 private struct WindowTileView: View {
     let item: WindowItem
+    let presentation: ResolvedTilePresentation
     let icon: NSImage?
     let isSelected: Bool
     let isHovered: Bool
@@ -100,18 +133,34 @@ private struct WindowTileView: View {
             }
 
             VStack(spacing: 2) {
-                Text(item.displayTitle)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if item.displayTitle != item.appName {
-                    Text(item.appName)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                if let subtitle = presentation.secondarySubtitle {
+                    Text(presentation.primaryTitle)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+
+                    HStack(spacing: 4) {
+                        if let dotColor = presentation.colorTag.swiftUIColor {
+                            AppLabelDotView(color: dotColor, size: 6.5)
+                        }
+                        Text(subtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                } else {
+                    HStack(spacing: 4) {
+                        if let dotColor = presentation.colorTag.swiftUIColor {
+                            AppLabelDotView(color: dotColor, size: 7.5)
+                        }
+                        Text(presentation.primaryTitle)
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -126,7 +175,7 @@ private struct WindowTileView: View {
                         MinimalCloseMark(isHighlighted: isHoveringClose)
                     }
                     .buttonStyle(.plain)
-                    .help(item.isAppEntry ? "退出 \(item.appName)" : "关闭窗口")
+                    .help(item.isAppEntry ? "退出 \(presentation.effectiveAppName)" : "关闭窗口")
                     .padding(SwitcherGridGeometry.closeButtonInset)
                     .transition(.opacity)
                 } else if let appBadge = item.appBadgeText {
@@ -221,8 +270,10 @@ private struct SwitcherGridView: View {
                 LazyVGrid(columns: cols, alignment: .center, spacing: SwitcherLayout.spacing) {
                     ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
                         let isHovered = (viewModel.hoveredIndex == index)
+                        let presentation = AppLabelResolver.resolve(item: item, labels: viewModel.appLabels)
                         WindowTileView(
                             item: item,
+                            presentation: presentation,
                             icon: viewModel.iconProvider(item.pid),
                             isSelected: index == viewModel.selectedIndex,
                             isHovered: isHovered,
@@ -321,6 +372,10 @@ final class SwitcherPanelController {
 
     var isVisible: Bool {
         panel.isVisible
+    }
+
+    func updateAppLabels(_ labels: [String: AppCustomLabel]) {
+        viewModel.appLabels = labels
     }
 
     func show(items: [WindowItem], selectedIndex: Int) {

@@ -350,7 +350,7 @@ public final class WindowMonitor: @unchecked Sendable {
 
             // Item 9: Fetch app.icon only once per PID (first sight or app launch),
             // avoiding repeated icon lookups on the main thread during every reconcile.
-            if !existingIconPIDs.contains(pid), let icon = app.icon {
+            if !existingIconPIDs.contains(pid), let icon = Self.resolveLiveIcon(for: app) {
                 newIcons[pid] = icon
             }
 
@@ -538,10 +538,22 @@ public final class WindowMonitor: @unchecked Sendable {
     }
 
     @MainActor
+    private static func resolveLiveIcon(for app: NSRunningApplication) -> NSImage? {
+        if let bundleURL = app.bundleURL,
+           !FileManager.default.fileExists(atPath: bundleURL.path),
+           let bundleID = app.bundleIdentifier,
+           let liveURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        {
+            return NSWorkspace.shared.icon(forFile: liveURL.path)
+        }
+        return app.icon
+    }
+
+    @MainActor
     private func snapshotAndCacheIcon(for app: NSRunningApplication, forceRefreshIcon: Bool = false) -> AppSnapshot {
         let pid = app.processIdentifier
         let needsIcon = forceRefreshIcon || snapshotLock.withLock { $0.iconsByPID[pid] == nil }
-        if needsIcon, let icon = app.icon {
+        if needsIcon, let icon = Self.resolveLiveIcon(for: app) {
             snapshotLock.withLock { state in
                 state.iconsByPID[pid] = icon
             }

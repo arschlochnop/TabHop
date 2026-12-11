@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="TabHop"
 BUNDLE_ID="io.tabhop.TabHop"
-VERSION="0.1.3"
+VERSION="0.1.4"
 ARCH="universal"
 CONFIGURATION="release"
 OUTPUT_DIR="$ROOT_DIR/dist"
@@ -24,7 +24,7 @@ usage() {
                               建议创建本地自签名证书并通过此参数指定。
   -a, --arch <架构>           universal（默认，arm64 + x86_64）| arm64 | x86_64
   -c, --configuration <配置>  release（默认）| debug
-  -v, --version <版本号>       应用版本号，默认 0.1.3
+  -v, --version <版本号>       应用版本号，默认 0.1.4
   -o, --output <目录>          输出目录，默认 ./dist
   -h, --help                  显示帮助信息
 EOF

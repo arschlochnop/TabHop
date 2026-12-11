@@ -67,6 +67,7 @@ final class AppCoordinator {
         preferences = preferencesStore.load()
         preferences.launchAtLogin = launchAtLoginController.isEnabled
         applyFilterPreferences()
+        switcherPanel.updateAppLabels(preferences.appLabels)
         statusBarController.updateShortcutDisplay(ShortcutFormatter.displayString(for: preferences.shortcut))
 
         wireCallbacks()
@@ -165,6 +166,7 @@ final class AppCoordinator {
         preferences.launchAtLogin = launchAtLoginController.isEnabled
 
         applyFilterPreferences()
+        switcherPanel.updateAppLabels(preferences.appLabels)
 
         if permissionMonitor.isTrusted && !isHotkeySuspended {
             if !hotkeyController.register(shortcut: preferences.shortcut) {
@@ -222,6 +224,13 @@ final class AppCoordinator {
         applyFilterPreferences()
     }
 
+    func setAppLabels(_ labels: [String: AppCustomLabel]) {
+        let sanitized = AppLabelResolver.sanitized(labels)
+        preferences.appLabels = sanitized
+        preferencesStore.save(preferences)
+        switcherPanel.updateAppLabels(sanitized)
+    }
+
     // MARK: - Diagnostics
 
     func collectExtraDiagnostics() -> [DiagnosticsField] {
@@ -264,7 +273,7 @@ final class AppCoordinator {
             DiagnosticsField(label: "开机自启", value: launchAtLoginText),
             DiagnosticsField(
                 label: "显示选项",
-                value: "最小化=\(preferences.includeMinimized ? "开" : "关"), 无窗口应用=\(preferences.includeWindowlessApps ? "开" : "关"), 排除应用数=\(preferences.excludedBundleIDs.count)"
+                value: "最小化=\(preferences.includeMinimized ? "开" : "关"), 无窗口应用=\(preferences.includeWindowlessApps ? "开" : "关"), 排除应用数=\(preferences.excludedBundleIDs.count), 自定义标记数=\(preferences.appLabels.count)"
             ),
             DiagnosticsField(
                 label: "当前追踪条目",
@@ -360,6 +369,9 @@ final class AppCoordinator {
         }
         settingsController.viewModel.onUpdateExcludedBundleIDs = { [weak self] bundleIDs in
             self?.setExcludedBundleIDs(bundleIDs)
+        }
+        settingsController.viewModel.onUpdateAppLabels = { [weak self] labels in
+            self?.setAppLabels(labels)
         }
         settingsController.viewModel.onQuit = {
             NSApp.terminate(nil)

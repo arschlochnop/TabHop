@@ -1596,5 +1596,125 @@ final class WindowlessAppResolverTests: XCTestCase {
         XCTAssertFalse(decoded.includeMinimized)
         XCTAssertEqual(decoded.excludedBundleIDs, ["com.example.skip"])
         XCTAssertTrue(decoded.launchAtLogin)
+        XCTAssertTrue(decoded.appLabels.isEmpty)
+    }
+}
+
+final class AppLabelResolverTests: XCTestCase {
+    func testUnlabeledItemPreservesDefaultTitleAndSubtitle() {
+        let mainWindow = WindowItem(
+            id: WindowID(1),
+            pid: 100,
+            bundleIdentifier: "com.tencent.xinWeChat",
+            appName: "微信",
+            title: "微信",
+            isMinimized: false
+        )
+        let resolvedMain = AppLabelResolver.resolve(item: mainWindow, labels: [:])
+        XCTAssertEqual(resolvedMain.primaryTitle, "微信")
+        XCTAssertNil(resolvedMain.secondarySubtitle)
+        XCTAssertEqual(resolvedMain.effectiveAppName, "微信")
+        XCTAssertEqual(resolvedMain.colorTag, .none)
+
+        let chatWindow = WindowItem(
+            id: WindowID(2),
+            pid: 100,
+            bundleIdentifier: "com.tencent.xinWeChat",
+            appName: "微信",
+            title: "产品群",
+            isMinimized: false
+        )
+        let resolvedChat = AppLabelResolver.resolve(item: chatWindow, labels: [:])
+        XCTAssertEqual(resolvedChat.primaryTitle, "产品群")
+        XCTAssertEqual(resolvedChat.secondarySubtitle, "微信")
+        XCTAssertEqual(resolvedChat.effectiveAppName, "微信")
+        XCTAssertEqual(resolvedChat.colorTag, .none)
+    }
+
+    func testAliasReplacesAppNameOnMainWindowSubWindowAndAppEntry() {
+        let labels: [String: AppCustomLabel] = [
+            "com.tencent.xinWeChat": AppCustomLabel(alias: "微信·主号", color: .green),
+            "com.tencent.xinWeChat.clone1": AppCustomLabel(alias: "微信·工作", color: .blue),
+        ]
+
+        // Main window whose title equals appName ("微信") promotes alias to primary line.
+        let mainWin = WindowItem(
+            id: WindowID(10),
+            pid: 101,
+            bundleIdentifier: "com.tencent.xinWeChat.clone1",
+            appName: "微信",
+            title: "微信",
+            isMinimized: false
+        )
+        let resolvedMain = AppLabelResolver.resolve(item: mainWin, labels: labels)
+        XCTAssertEqual(resolvedMain.primaryTitle, "微信·工作")
+        XCTAssertNil(resolvedMain.secondarySubtitle)
+        XCTAssertEqual(resolvedMain.effectiveAppName, "微信·工作")
+        XCTAssertEqual(resolvedMain.colorTag, .blue)
+
+        // Detached chat window keeps chat title as primary and shows alias as subtitle.
+        let chatWin = WindowItem(
+            id: WindowID(11),
+            pid: 101,
+            bundleIdentifier: "com.tencent.xinWeChat.clone1",
+            appName: "微信",
+            title: "产品群",
+            isMinimized: false
+        )
+        let resolvedChat = AppLabelResolver.resolve(item: chatWin, labels: labels)
+        XCTAssertEqual(resolvedChat.primaryTitle, "产品群")
+        XCTAssertEqual(resolvedChat.secondarySubtitle, "微信·工作")
+        XCTAssertEqual(resolvedChat.effectiveAppName, "微信·工作")
+        XCTAssertEqual(resolvedChat.colorTag, .blue)
+
+        // Windowless app entry shows alias on primary line with color tag.
+        let appEntry = WindowItem(
+            id: .forAppEntry(pid: 100),
+            pid: 100,
+            bundleIdentifier: "com.tencent.xinWeChat",
+            appName: "微信",
+            title: "",
+            isMinimized: false,
+            isAppEntry: true
+        )
+        let resolvedApp = AppLabelResolver.resolve(item: appEntry, labels: labels)
+        XCTAssertEqual(resolvedApp.primaryTitle, "微信·主号")
+        XCTAssertNil(resolvedApp.secondarySubtitle)
+        XCTAssertEqual(resolvedApp.effectiveAppName, "微信·主号")
+        XCTAssertEqual(resolvedApp.colorTag, .green)
+    }
+
+    func testColorOnlyLabelKeepsOriginalTitlesAndAppliesColor() {
+        let labels = ["com.tencent.xinWeChat": AppCustomLabel(alias: "   ", color: .orange)]
+        let item = WindowItem(
+            id: WindowID(20),
+            pid: 200,
+            bundleIdentifier: "com.tencent.xinWeChat",
+            appName: "微信",
+            title: "微信",
+            isMinimized: false
+        )
+        let resolved = AppLabelResolver.resolve(item: item, labels: labels)
+        XCTAssertEqual(resolved.primaryTitle, "微信")
+        XCTAssertNil(resolved.secondarySubtitle)
+        XCTAssertEqual(resolved.colorTag, .orange)
+    }
+
+    func testSanitizedAndPreferencesCodableRoundTrip() throws {
+        let raw: [String: AppCustomLabel] = [
+            " com.tencent.xinWeChat ": AppCustomLabel(alias: " 微信·主号 ", color: .green),
+            "com.example.empty": AppCustomLabel(alias: "  ", color: .none),
+            "   ": AppCustomLabel(alias: "Invalid", color: .red),
+            "com.example.colorOnly": AppCustomLabel(alias: "", color: .purple),
+        ]
+        let clean = AppLabelResolver.sanitized(raw)
+        XCTAssertEqual(clean.count, 2)
+        XCTAssertEqual(clean["com.tencent.xinWeChat"], AppCustomLabel(alias: "微信·主号", color: .green))
+        XCTAssertEqual(clean["com.example.colorOnly"], AppCustomLabel(alias: "", color: .purple))
+
+        let prefs = AppPreferences(appLabels: clean)
+        let encoded = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: encoded)
+        XCTAssertEqual(decoded.appLabels, clean)
     }
 }

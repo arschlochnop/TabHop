@@ -19,6 +19,16 @@ final class SettingsViewModel {
         var id: String { bundleID }
     }
 
+    struct AppLabelRow: Identifiable, Equatable {
+        let bundleID: String
+        let appDisplayName: String
+        let icon: NSImage?
+        var alias: String
+        var color: AppLabelColor
+
+        var id: String { bundleID }
+    }
+
     var shortcut: ShortcutSpec = .defaultShortcut
     var isRecordingShortcut = false
     var shortcutError: String?
@@ -26,6 +36,7 @@ final class SettingsViewModel {
     var includeMinimized = true
     var includeWindowlessApps = true
     var excludedApps: [ExcludedAppRow] = []
+    var appLabelRows: [AppLabelRow] = []
     var isFullModeAvailable = true
 
     var onUpdateShortcut: ((ShortcutSpec) -> Bool)?
@@ -33,6 +44,7 @@ final class SettingsViewModel {
     var onToggleIncludeMinimized: ((Bool) -> Void)?
     var onToggleIncludeWindowlessApps: ((Bool) -> Void)?
     var onUpdateExcludedBundleIDs: (([String]) -> Void)?
+    var onUpdateAppLabels: (([String: AppCustomLabel]) -> Void)?
     var onQuit: (() -> Void)?
 
     private var keyMonitor: Any?
@@ -43,6 +55,14 @@ final class SettingsViewModel {
         includeMinimized = preferences.includeMinimized
         includeWindowlessApps = preferences.includeWindowlessApps
         excludedApps = preferences.excludedBundleIDs.map(Self.resolveAppRow(bundleID:))
+        appLabelRows = preferences.appLabels
+            .map { bundleID, label in
+                Self.resolveAppLabelRow(bundleID: bundleID, label: label)
+            }
+            .sorted {
+                $0.appDisplayName.localizedCaseInsensitiveCompare($1.appDisplayName) == .orderedAscending
+                    || ($0.appDisplayName == $1.appDisplayName && $0.bundleID < $1.bundleID)
+            }
         shortcutError = nil
     }
 
@@ -131,19 +151,44 @@ final class SettingsViewModel {
     }
 
     func runningCandidateApps() -> [(bundleID: String, name: String)] {
-        let excludedSet = Set(excludedApps.map(\.bundleID))
+        runningRegularCandidates(excluding: Set(excludedApps.map(\.bundleID)))
+    }
+
+    func runningLabelCandidateApps() -> [(bundleID: String, name: String)] {
+        runningRegularCandidates(excluding: Set(appLabelRows.map(\.bundleID)))
+    }
+
+    private func runningRegularCandidates(excluding excludedSet: Set<String>) -> [(bundleID: String, name: String)] {
         let selfPID = ProcessInfo.processInfo.processIdentifier
         var seen = Set<String>()
-        var result: [(String, String)] = []
+        var rawEntries: [(bundleID: String, localizedName: String, fileName: String?)] = []
 
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular,
                   app.processIdentifier != selfPID,
                   let bundleID = app.bundleIdentifier,
-                  !excludedSet.contains(bundleID),
                   seen.insert(bundleID).inserted
             else { continue }
-            result.append((bundleID, app.localizedName ?? bundleID))
+            let name = app.localizedName ?? bundleID
+            let fileName = Self.liveBundleURL(for: app, bundleID: bundleID)?.lastPathComponent
+            rawEntries.append((bundleID, name, fileName))
+        }
+
+        // Disambiguate multi-instance apps sharing the same localizedName (e.g. "微信" from WeChat.app & WeChat 1.app).
+        var nameCounts: [String: Int] = [:]
+        for entry in rawEntries {
+            nameCounts[entry.localizedName, default: 0] += 1
+        }
+
+        var result: [(String, String)] = []
+        for entry in rawEntries where !excludedSet.contains(entry.bundleID) {
+            let label: String
+            if (nameCounts[entry.localizedName] ?? 0) > 1, let fileName = entry.fileName {
+                label = "\(entry.localizedName) (\(fileName))"
+            } else {
+                label = entry.localizedName
+            }
+            result.append((entry.bundleID, label))
         }
         return result.sorted { $0.1.localizedCaseInsensitiveCompare($1.1) == .orderedAscending }
     }
@@ -164,6 +209,59 @@ final class SettingsViewModel {
                 }
             }
         }
+    }
+
+    func addAppLabel(bundleID: String) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !appLabelRows.contains(where: { $0.bundleID == trimmed }) else { return }
+        let row = Self.resolveAppLabelRow(bundleID: trimmed, label: AppCustomLabel())
+        appLabelRows.insert(row, at: 0)
+    }
+
+    func updateAppLabelAlias(bundleID: String, alias: String) {
+        guard let index = appLabelRows.firstIndex(where: { $0.bundleID == bundleID }) else { return }
+        guard appLabelRows[index].alias != alias else { return }
+        appLabelRows[index].alias = alias
+        persistAppLabels()
+    }
+
+    func updateAppLabelColor(bundleID: String, color: AppLabelColor) {
+        guard let index = appLabelRows.firstIndex(where: { $0.bundleID == bundleID }) else { return }
+        guard appLabelRows[index].color != color else { return }
+        appLabelRows[index].color = color
+        persistAppLabels()
+    }
+
+    func removeAppLabel(bundleID: String) {
+        appLabelRows.removeAll { $0.bundleID == bundleID }
+        persistAppLabels()
+    }
+
+    func chooseAppForLabelFromDisk() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要标记的应用"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                if let bundleID = Bundle(url: url)?.bundleIdentifier {
+                    addAppLabel(bundleID: bundleID)
+                }
+            }
+        }
+    }
+
+    private func persistAppLabels() {
+        var map: [String: AppCustomLabel] = [:]
+        for row in appLabelRows {
+            map[row.bundleID] = AppCustomLabel(alias: row.alias, color: row.color)
+        }
+        onUpdateAppLabels?(AppLabelResolver.sanitized(map))
     }
 
     private func handleRecordedKeyDown(_ event: NSEvent) {
@@ -208,17 +306,68 @@ final class SettingsViewModel {
     }
 
     private static func resolveAppRow(bundleID: String) -> ExcludedAppRow {
+        let resolved = resolveAppIdentity(bundleID: bundleID)
+        return ExcludedAppRow(bundleID: bundleID, displayName: resolved.displayName, icon: resolved.icon)
+    }
+
+    private static func resolveAppLabelRow(bundleID: String, label: AppCustomLabel) -> AppLabelRow {
+        let resolved = resolveAppIdentity(bundleID: bundleID)
+        return AppLabelRow(
+            bundleID: bundleID,
+            appDisplayName: resolved.displayNameWithBundle,
+            icon: resolved.icon,
+            alias: label.alias,
+            color: label.color
+        )
+    }
+
+    private static func liveBundleURL(for running: NSRunningApplication?, bundleID: String) -> URL? {
+        if let url = running?.bundleURL, FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        if let liveURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return liveURL
+        }
+        return running?.bundleURL
+    }
+
+    private static func resolveAppIdentity(bundleID: String) -> (displayName: String, displayNameWithBundle: String, icon: NSImage?) {
+        if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) {
+            let name = running.localizedName ?? bundleID
+            let liveURL = liveBundleURL(for: running, bundleID: bundleID)
+            let bundleFile = liveURL?.lastPathComponent
+            let withBundle: String
+            if let bundleFile, liveURL?.deletingPathExtension().lastPathComponent != name {
+                withBundle = "\(name) · \(bundleFile)"
+            } else if let bundleFile {
+                withBundle = "\(name) (\(bundleFile))"
+            } else {
+                withBundle = name
+            }
+            let icon: NSImage?
+            if let liveURL, FileManager.default.fileExists(atPath: liveURL.path) {
+                icon = NSWorkspace.shared.icon(forFile: liveURL.path)
+            } else {
+                icon = running.icon
+            }
+            return (name, withBundle, icon)
+        }
         if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             let name = FileManager.default.displayName(atPath: appURL.path)
+            let bundleFile = appURL.lastPathComponent
+            let withBundle = (appURL.deletingPathExtension().lastPathComponent != name)
+                ? "\(name) · \(bundleFile)"
+                : name
             let icon = NSWorkspace.shared.icon(forFile: appURL.path)
-            return ExcludedAppRow(bundleID: bundleID, displayName: name, icon: icon)
+            return (name, withBundle, icon)
         }
-        return ExcludedAppRow(bundleID: bundleID, displayName: bundleID, icon: nil)
+        return (bundleID, bundleID, nil)
     }
 }
 
 private enum SettingsTab: Hashable {
     case general
+    case labels
     case data
     case updates
     case about
@@ -245,6 +394,12 @@ private struct SettingsRootView: View {
                 Label("通用", systemImage: "gearshape")
             }
             .tag(SettingsTab.general)
+
+            AppLabelsSettingsTab(viewModel: viewModel)
+                .tabItem {
+                    Label("标记", systemImage: "tag")
+                }
+                .tag(SettingsTab.labels)
 
             DataAndDiagnosticsTab(
                 backupConfiguration: backupConfiguration,
@@ -467,6 +622,186 @@ private struct GeneralSettingsTab: View {
     }
 }
 
+private struct AppLabelsSettingsTab: View {
+    var viewModel: SettingsViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("应用别名与颜色标记")
+                        .font(.headline)
+                    Text("为多开应用（如多开微信）设置自定义显示名和色标，按 Bundle ID 持久生效。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+            }
+
+            HStack {
+                let candidates = viewModel.runningLabelCandidateApps()
+                if !candidates.isEmpty {
+                    Menu("添加运行中应用") {
+                        ForEach(candidates, id: \.bundleID) { candidate in
+                            Button(candidate.name) {
+                                viewModel.addAppLabel(bundleID: candidate.bundleID)
+                            }
+                        }
+                    }
+                    .menuStyle(.borderedButton)
+                    .fixedSize()
+                }
+
+                Button("选择应用…") {
+                    viewModel.chooseAppForLabelFromDisk()
+                }
+
+                Spacer()
+            }
+
+            Group {
+                if viewModel.appLabelRows.isEmpty {
+                    VStack(spacing: 6) {
+                        Text("暂无自定义标记")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Text("添加应用后可设置自定义别名与颜色圆点，切换面板将即时显示。")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(viewModel.appLabelRows) { row in
+                                AppLabelRowView(
+                                    row: row,
+                                    onAliasChanged: { newAlias in
+                                        viewModel.updateAppLabelAlias(bundleID: row.bundleID, alias: newAlias)
+                                    },
+                                    onColorChanged: { newColor in
+                                        viewModel.updateAppLabelColor(bundleID: row.bundleID, color: newColor)
+                                    },
+                                    onRemove: {
+                                        viewModel.removeAppLabel(bundleID: row.bundleID)
+                                    }
+                                )
+                            }
+                        }
+                        .padding(10)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+            )
+        }
+        .padding(20)
+    }
+}
+
+private struct AppLabelRowView: View {
+    let row: SettingsViewModel.AppLabelRow
+    let onAliasChanged: (String) -> Void
+    let onColorChanged: (AppLabelColor) -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if let icon = row.icon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .frame(width: 24, height: 24)
+                } else {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.secondary.opacity(0.25))
+                        .frame(width: 24, height: 24)
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(row.appDisplayName)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    Text(row.bundleID)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button("移除", action: onRemove)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                TextField(
+                    "自定义别名（如 微信·工作）",
+                    text: Binding(
+                        get: { row.alias },
+                        set: { onAliasChanged($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.callout)
+
+                HStack(spacing: 5) {
+                    ForEach(AppLabelColor.allCases, id: \.self) { colorOption in
+                        let isSelected = (row.color == colorOption)
+                        Button {
+                            onColorChanged(colorOption)
+                        } label: {
+                            ZStack {
+                                if let swatch = colorOption.swiftUIColor {
+                                    Circle()
+                                        .fill(swatch)
+                                        .frame(width: 13, height: 13)
+                                } else {
+                                    Circle()
+                                        .strokeBorder(Color.secondary.opacity(0.6), lineWidth: 1)
+                                        .overlay(
+                                            Rectangle()
+                                                .fill(Color.secondary.opacity(0.65))
+                                                .frame(width: 9, height: 1)
+                                                .rotationEffect(.degrees(-45))
+                                        )
+                                        .frame(width: 13, height: 13)
+                                }
+
+                                if isSelected {
+                                    Circle()
+                                        .strokeBorder(Color.primary.opacity(0.85), lineWidth: 1.5)
+                                        .frame(width: 18, height: 18)
+                                }
+                            }
+                            .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help(colorOption.displayName)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.65))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
 private struct DataAndDiagnosticsTab: View {
     let backupConfiguration: ConfigBackupConfiguration
     let extraDiagnostics: () -> [DiagnosticsField]
@@ -479,7 +814,7 @@ private struct DataAndDiagnosticsTab: View {
                     configuration: backupConfiguration,
                     onDidImport: onDidImportBackup
                 )
-                Text("备份内容包含快捷键、最小化与无窗口应用选项及排除应用列表（preferences.json）。导入后立即生效，无需重启。")
+                Text("备份内容包含快捷键、显示选项、应用别名色标及排除应用列表（preferences.json）。导入后立即生效，无需重启。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
