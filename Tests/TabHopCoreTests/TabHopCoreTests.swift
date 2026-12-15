@@ -1563,6 +1563,55 @@ final class WindowlessAppResolverTests: XCTestCase {
         XCTAssertEqual(afterClose.map(\.pid), [400])
     }
 
+    func testWeChatAppEntryShownWhenOnlyMiniProgramWindowsRemainOpen() {
+        var store = WindowListStore(filterConfig: WindowFilterConfig(includeWindowlessApps: true))
+        let wechatMain = RunningRegularApp(
+            pid: 44969,
+            bundleIdentifier: "com.tencent.xinWeChat",
+            appName: "微信",
+            lastActivatedAt: 200
+        )
+        let wechatClone = RunningRegularApp(
+            pid: 46039,
+            bundleIdentifier: "com.tencent.xinWeChat.clone1",
+            appName: "微信",
+            lastActivatedAt: 150
+        )
+        let chrome = RunningRegularApp(
+            pid: 50000,
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Google Chrome",
+            lastActivatedAt: 180
+        )
+
+        // WeChat (44969) has 2 mini-program windows open, main window closed.
+        store.upsert(makeWindow(id: 199036, pid: 44969, bundleID: "com.tencent.xinWeChat", appName: "微信", title: "人保寿险E服务"))
+        store.upsert(makeWindow(id: 199046, pid: 44969, bundleID: "com.tencent.xinWeChat", appName: "微信", title: "北京京都儿童医院互联网医院"))
+        // WeChat clone (46039) has 1 mini-program window open, main window closed.
+        store.upsert(makeWindow(id: 199050, pid: 46039, bundleID: "com.tencent.xinWeChat.clone1", appName: "微信", title: "美团"))
+        // Chrome (50000) has 2 normal web windows whose titles differ from "Google Chrome" -> must NOT get an app entry.
+        store.upsert(makeWindow(id: 200001, pid: 50000, bundleID: "com.google.Chrome", appName: "Google Chrome", title: "GitHub"))
+        store.upsert(makeWindow(id: 200002, pid: 50000, bundleID: "com.google.Chrome", appName: "Google Chrome", title: "Docs"))
+
+        let entriesWhileMainClosed = WindowlessAppResolver.appEntries(
+            runningRegularApps: [wechatMain, wechatClone, chrome],
+            listedWindows: store.orderedWindows(),
+            config: store.filterConfig
+        )
+        XCTAssertEqual(entriesWhileMainClosed.map(\.pid), [44969, 46039])
+        XCTAssertTrue(entriesWhileMainClosed.allSatisfy(\.isAppEntry))
+
+        // Once WeChat 4.x main window (titled "Weixin") reopens on 44969, its app entry disappears,
+        // while clone 46039 (still only showing a mini-program) keeps its app entry.
+        store.upsert(makeWindow(id: 195435, pid: 44969, bundleID: "com.tencent.xinWeChat", appName: "微信", title: "Weixin"))
+        let entriesAfterMainReopened = WindowlessAppResolver.appEntries(
+            runningRegularApps: [wechatMain, wechatClone, chrome],
+            listedWindows: store.orderedWindows(),
+            config: store.filterConfig
+        )
+        XCTAssertEqual(entriesAfterMainReopened.map(\.pid), [46039])
+    }
+
     func testMultipleAppEntriesSortByMostRecentActivationThenName() {
         let runningApps = [
             RunningRegularApp(pid: 1, bundleIdentifier: "com.example.c", appName: "Zeta", lastActivatedAt: nil),

@@ -1473,9 +1473,14 @@ public final class WindowMonitor: @unchecked Sendable {
                 return
             }
 
+            let previousFocusedID = snapshotLock.withLock { $0.activeFocusedWindowID }
+
             if let existingID = resolveWindowID(for: windowElement, pid: pid),
                let existingRecord = store.record(for: existingID)
             {
+                if let previousFocusedID, previousFocusedID != existingID {
+                    pruneIfOrderedOut(windowID: previousFocusedID, expectedPID: pid, appIsHidden: app.isHidden)
+                }
                 observerManager.subscribeWindowNotifications(pid: pid, windowID: existingID, element: windowElement)
                 if !existingRecord.isMinimized {
                     store.promoteToFront(existingID, isOwnerAppActive: true)
@@ -1491,6 +1496,9 @@ public final class WindowMonitor: @unchecked Sendable {
                 app: app,
                 minimumWindowSize: store.filterConfig.minimumWindowSize
             ) {
+                if let previousFocusedID, previousFocusedID != metadata.id {
+                    pruneIfOrderedOut(windowID: previousFocusedID, expectedPID: pid, appIsHidden: app.isHidden)
+                }
                 destroyedDuringCurrentPass.remove(metadata.id)
                 probeTracker.markResolved(metadata.id)
                 observerManager.subscribeWindowNotifications(pid: pid, windowID: metadata.id, element: windowElement)
@@ -1509,6 +1517,33 @@ public final class WindowMonitor: @unchecked Sendable {
     }
 
     // MARK: - Helpers
+
+    /// Removes a previously focused window immediately if its app ordered it out on close
+    /// without emitting `kAXUIElementDestroyedNotification` (e.g. closing WeChat's main window
+    /// while mini-program windows of the same PID remain open and take focus).
+    private func pruneIfOrderedOut(windowID: WindowID, expectedPID: pid_t, appIsHidden: Bool) {
+        guard bridge.isFullModeAvailable,
+              let record = store.record(for: windowID),
+              record.pid == expectedPID,
+              let rawWid = record.windowNumber
+        else { return }
+
+        if let row = bridge.windowRow(for: CGWindowID(rawWid)) {
+            let isStillLive = row.isOrderedIn || row.isMinimizedTag || row.isHiddenAppTag || appIsHidden
+            guard !isStillLive else { return }
+        }
+
+        destroyedDuringCurrentPass.insert(windowID)
+        if let handle = registry.element(for: windowID) {
+            observerManager.unsubscribeWindowNotifications(
+                pid: handle.pid,
+                windowID: windowID,
+                element: handle.element
+            )
+        }
+        registry.remove(id: windowID)
+        store.removeWindow(windowID)
+    }
 
     private func liveCGWindowIDs(forPID pid: pid_t) -> Set<CGWindowID> {
         guard let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
