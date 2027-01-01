@@ -346,8 +346,8 @@ final class SwitcherPanelController {
             backing: .buffered,
             defer: false
         )
-        p.level = .statusBar
         p.isFloatingPanel = true
+        p.level = .popUpMenu
         p.becomesKeyOnlyIfNeeded = true
         p.acceptsMouseMovedEvents = true
         p.isOpaque = false
@@ -390,6 +390,7 @@ final class SwitcherPanelController {
         viewModel.sessionRevision &+= 1
         let targetScreen = screenUnderMouse() ?? NSScreen.main ?? NSScreen.screens.first
         applyLayout(items: items, selectedIndex: selectedIndex, on: targetScreen)
+        panel.level = .popUpMenu
         panel.orderFrontRegardless()
         installMouseMonitors()
         #if DEBUG
